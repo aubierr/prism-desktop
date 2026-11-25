@@ -1,7 +1,8 @@
 import threading
 
 import pytest
-from PyQt6.QtCore import QCoreApplication, QTimer
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication
 
 from services import local_ipc
 
@@ -14,7 +15,7 @@ def private_server_name(tmp_path, monkeypatch):
 
 @pytest.fixture(scope="module")
 def qapp():
-    return QCoreApplication.instance() or QCoreApplication([])
+    return QApplication.instance() or QApplication([])
 
 
 def test_server_name_is_stable_and_per_config(tmp_path, monkeypatch):

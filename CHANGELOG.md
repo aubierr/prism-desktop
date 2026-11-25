@@ -18,6 +18,42 @@
 - On Windows, when the Credential Manager can't be used, the token file is now encrypted with your Windows account (DPAPI) instead of a key derived from the machine ID. An existing token file is converted the next time the app starts.
 - The auto-updater now refuses a download it cannot check against the release's SHA256SUMS, instead of installing it unchecked when that file is missing.
 
+### Notifications
+
+- The first-run walkthrough now appears in the notification drawer inside the dashboard, like every other message, instead of in a separate floating window. If you close the dashboard part-way through it carries on from the same page, and opening Settings ends it.
+
+## 1.8.2
+
+### Notifications
+
+- Messages now appear inside the dashboard instead of in a separate bar beside it. The dashboard smoothly grows a strip on the side away from the tray, the message slides out into it, and the dashboard shrinks back when it's gone. Nothing else moves: tiles and buttons stay where they are on screen.
+- If the screen has no room for the dashboard to grow, the message floats over the bottom of the dashboard instead.
+- Each message has an icon and colour for its type (info, success, warning, error). A thin line along the bottom shows how long it stays. Hovering pauses it, and moving away resumes it.
+- Messages queue instead of replacing each other, and a message no longer disappears because a question was showing. Back-to-back messages swap in place without the dashboard shrinking in between. Update progress, then the result, update one card in place.
+- Questions have clear buttons ("Remove" / "Cancel", "Install" / "Not now") instead of Yes/No, and wait 20 seconds instead of 5 before counting as "no".
+- Messages that arrive while the dashboard is closed wait until you next open it. If a shortcut triggers a button that is unavailable while the dashboard is closed, you get a system notification instead.
+- A message no longer closes an open control panel, such as a dimmer.
+- "Updated to …" links to what's new. The GeoClue message can copy the install command.
+
+### Fixes
+
+- On macOS, the camera picture-in-picture window no longer changes shape when you double-click or drag near its edge. That cropped or stretched the picture.
+- On macOS, the close button, camera name and resize handle of the picture-in-picture window now show while another app is in front.
+- Removing a camera tile, or pointing it at another camera, now closes its picture-in-picture window. It kept playing before.
+
+### Security
+
+- `prism.log` no longer contains your GPS coordinates when Prism gets a location fix, only how accurate it is.
+
+## 1.8.1
+
+### Fixes
+
+- Updating from inside Prism on Windows works again. The update closed Prism without installing anything or reopening it, because the installer stopped itself along with the app.
+- If a silent Windows update ever fails, the installer now leaves `update-installer.log` next to your config.
+
+## 1.8
+
 ### Camera picture-in-picture
 
 - New: pop a camera out into a floating window that stays on top and keeps playing while the dashboard is closed. Right-click a camera or 3D printer tile and choose "Picture in picture", or use the new button in the camera view.

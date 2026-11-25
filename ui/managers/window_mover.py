@@ -68,10 +68,13 @@ class WindowMoveMixin:
 
     def reset_window_position(self):
         """Forget the dragged position and snap back next to the tray."""
+        # The drawer may have to open on the other side after this.
+        self.notice_center.set_held(True)
         if window_placement.clear_anchor(self.config):
             logger.info("Window position reset to the tray")
             self.save_config_requested.emit()
         self.refresh_tray_anchor(move_now=True)
+        self.notice_center.set_held(False)
 
     # ── Grabbing ─────────────────────────────────────────────────────────
 
@@ -85,7 +88,9 @@ class WindowMoveMixin:
         return y > self.height() - RESIZE_MARGIN
 
     def _start_window_move(self, global_pos: QPoint):
-        self._dismiss_banner_immediate()
+        # Put any notice away first: the drawer must not resize the window mid-move,
+        # and the saved corner must be that of the window without it.
+        self.notice_center.set_held(True)
         if getattr(self, 'overlay_manager', None):
             self.overlay_manager.close_all_overlays()
         self._ignore_focus_loss = True
@@ -153,6 +158,7 @@ class WindowMoveMixin:
         window_placement.save_anchor(self.config, self.geometry())
         logger.info(f"Window moved; saved position {self.config['appearance'][window_placement.CONFIG_KEY]}")
         self.save_config_requested.emit()
+        self.notice_center.set_held(False)
 
         if self._glass_ui and self.isVisible():
             self._refresh_glass_background()

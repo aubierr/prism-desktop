@@ -110,6 +110,7 @@ from core.ha_client import HAClient
 from core.ha_websocket import HAWebSocket
 from ui.dashboard import Dashboard
 from ui.grid_layout_engine import is_real_button, plan_move
+from ui.widgets.dashboard_button import pip_camera_entity
 
 from ui.tray_manager import TrayManager
 from services.notifications import NotificationManager
@@ -256,8 +257,7 @@ class PrismDesktopApp(QObject):
         if self.dashboard:
             QTimer.singleShot(0, self._show_dashboard_near_tray)
 
-        # Welcome banner on first launch
-        self._welcome_banner = None
+        # Welcome walkthrough on first launch
         QTimer.singleShot(800, self._maybe_show_welcome)
 
         # Refresh buttons once the MDI mapping finishes loading in the background
@@ -266,43 +266,24 @@ class PrismDesktopApp(QObject):
         QTimer.singleShot(2000, self.check_for_updates)
 
     def _maybe_show_welcome(self):
-        """Show the welcome banner on first launch (or when --welcome is passed)."""
+        """Show the welcome walkthrough on first launch (or when --welcome is passed)."""
         if self.config.get("welcome_shown", False) and WELCOME_ARG not in sys.argv:
             return
-        if not self.dashboard or not self.dashboard.isVisible():
-            return
-        self._show_welcome_banner()
-
-    def _show_welcome_banner(self):
-        from ui.widgets.welcome_banner import WelcomeBanner
-        from ui.constants import ROOT_MARGIN
-
-        appearance = self.config.get("appearance", {})
-        glass_ui = appearance.get("glass_ui", False)
-        glass_is_light = self.theme_manager.get_effective_theme() == "light" if self.theme_manager else False
-        button_style = appearance.get("button_style", "Gradient")
-        border_effect = appearance.get("border_effect", "None")
-
         dash = self.dashboard
+        if not dash:
+            return
+        from ui.notifications import notify_welcome
+
+        # It is shown in the dashboard's notice drawer (waiting for the dashboard to open
+        # if it is closed). Keep the dashboard up while it is read; opening Settings ends it.
         dash.set_ignore_focus_loss(True)
-        # Dismiss the banner if the user opens settings
-        dash.btn_settings.clicked.connect(self._on_welcome_done)
+        dash.btn_settings.clicked.connect(self._end_welcome)
+        notify_welcome(dash, self._on_welcome_done)
 
-        self._welcome_banner = WelcomeBanner(
-            button_style=button_style,
-            border_effect=border_effect,
-            text_color="#ffffff" if not glass_is_light else "#222222",
-            glass_ui=glass_ui,
-            glass_is_light=glass_is_light,
-        )
-        self._welcome_banner.finished.connect(self._on_welcome_done)
+    def _end_welcome(self):
+        from ui.notifications import dismiss_welcome
 
-        above = not dash._is_top_anchored()
-        if above:
-            container_edge = dash.y() + ROOT_MARGIN
-        else:
-            container_edge = dash.y() + dash.height() - ROOT_MARGIN
-        self._welcome_banner.show_at(dash.x(), dash.width(), container_edge, above)
+        dismiss_welcome(self.dashboard)
 
     def _on_welcome_done(self):
         self.config["welcome_shown"] = True
@@ -310,13 +291,9 @@ class PrismDesktopApp(QObject):
         if self.dashboard:
             self.dashboard.set_ignore_focus_loss(False)
             try:
-                self.dashboard.btn_settings.clicked.disconnect(self._on_welcome_done)
-            except RuntimeError:
-                pass
-        if self._welcome_banner:
-            self._welcome_banner.finished.disconnect(self._on_welcome_done)
-            self._welcome_banner.hide()
-        self._welcome_banner = None
+                self.dashboard.btn_settings.clicked.disconnect(self._end_welcome)
+            except (TypeError, RuntimeError):
+                pass  # already disconnected
 
     def _pid_file_path(self) -> Path:
         from core.utils import get_config_path
@@ -360,8 +337,10 @@ class PrismDesktopApp(QObject):
             # Already prompted for this version: silent check only
             prompted_version = self.config.get('macos_accessibility_prompted_version')
             if prompted_version == APP_VERSION:
-                is_trusted = AXIsProcessTrusted()
-                logger.info(f"macOS Accessibility: Silent check (trusted={is_trusted}).")
+                if AXIsProcessTrusted():
+                    logger.info("macOS Accessibility: Silent check, permission granted.")
+                else:
+                    logger.info("macOS Accessibility: Silent check, permission not granted.")
                 return
 
             # First launch of this version: prompt if not (or no longer) trusted
@@ -432,6 +411,18 @@ class PrismDesktopApp(QObject):
         buttons = self.config.get('buttons', [])
         self.button_shortcut_manager.update_shortcuts(buttons)
 
+    def _close_orphaned_pips(self):
+        """Close the camera PiP windows whose camera no tile uses any more.
+
+        Call it once the final tile list is in self.config. A PiP is meant to
+        outlive the dashboard, so only the tiles decide, not whether it is open.
+        The window position stays in the config for when the tile comes back.
+        """
+        wanted = {pip_camera_entity(cfg) for cfg in self.config.get('buttons', [])}
+        for entity_id in self.camera_pip.open_entities():
+            if entity_id not in wanted:
+                self.camera_pip.close(entity_id)
+
     def _on_button_shortcut_triggered(self, config: dict):
         """Fire the button action for a globally triggered button shortcut."""
         self.on_button_clicked(config)
@@ -459,6 +450,8 @@ class PrismDesktopApp(QObject):
             cols=cols,
         )
         self.dashboard.set_buttons(self.config.get('buttons', []), self.config.get('appearance', {}))
+        # Messages that can't wait for the dashboard to open go out as OS notifications.
+        self.dashboard.notice_center.system_notify = self.notification_manager.show_app_notification
 
         # Connect signals
         self.dashboard.button_clicked.connect(self.on_button_clicked)
@@ -863,6 +856,8 @@ class PrismDesktopApp(QObject):
             clear_token()
 
         glass_ui_enabled = self._adopt_config(new_config)
+        # Before a restart of the HA connections, so no stream is restarted just to be closed.
+        self._close_orphaned_pips()
         self._apply_layout_settings()
         self._apply_shortcut_settings()
         if glass_ui_enabled and self.dashboard:
@@ -1035,6 +1030,7 @@ class PrismDesktopApp(QObject):
 
         self.config['buttons'] = buttons
         self.save_config()
+        self._close_orphaned_pips()
 
         # Update Dashboard
         if self.dashboard:
@@ -1071,6 +1067,7 @@ class PrismDesktopApp(QObject):
         buttons.append(new_config)
         self.config['buttons'] = buttons
         self.save_config()
+        self._close_orphaned_pips()
 
         if self.dashboard:
             self.dashboard.set_buttons(buttons, self.config.get('appearance', {}))
@@ -1106,6 +1103,7 @@ class PrismDesktopApp(QObject):
 
         self.config['buttons'] = buttons
         self.save_config()
+        self._close_orphaned_pips()
         if self.dashboard:
             self._rebuild_dashboard_buttons(buttons)
 
@@ -1141,6 +1139,7 @@ class PrismDesktopApp(QObject):
             b for b in buttons if not (b.get('row') == row and b.get('col') == col and b.get('page', 0) == page)
         ]
         self.save_config()
+        self._close_orphaned_pips()
         if self.dashboard:
             self.dashboard.set_buttons(self.config['buttons'], self.config.get('appearance', {}))
 
@@ -1191,6 +1190,7 @@ class PrismDesktopApp(QObject):
                 btns.append(new_cfg)
                 self.config['buttons'] = btns
                 self.save_config()
+                self._close_orphaned_pips()
                 self.dashboard.set_buttons(btns, self.config.get('appearance', {}))
 
             from ui.notifications import notify_move_as_1x1
@@ -1212,6 +1212,7 @@ class PrismDesktopApp(QObject):
 
         self.config['buttons'] = buttons
         self.save_config()
+        self._close_orphaned_pips()
         self.dashboard.set_buttons(buttons, self.config.get('appearance', {}))
 
     @pyqtSlot(dict)

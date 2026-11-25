@@ -7,7 +7,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-APP_VERSION = "1.8"
+APP_VERSION = "1.8.2"
 # What the user sees, so a build of this fork can't be mistaken for an official
 # release. APP_VERSION stays the plain number: update checks, the version sent
 # to Home Assistant and the macOS bundle version all compare or parse it.

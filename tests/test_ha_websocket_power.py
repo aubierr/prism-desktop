@@ -4,7 +4,7 @@
 import asyncio
 
 import pytest
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWidgets import QApplication
 
 from core.ha_websocket import HAWebSocket
 
@@ -13,7 +13,7 @@ PUSH_ID = 7
 
 @pytest.fixture(scope="module")
 def qapp():
-    return QCoreApplication.instance() or QCoreApplication([])
+    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture
