@@ -211,7 +211,7 @@ On first launch, you'll be prompted for:
 
 ### Moving the window
 
-Drag the dashboard by its right edge (or the top/bottom edge that doesn't resize it), or hold **Alt** and drag from anywhere on it. It reopens at the same place, on the same screen, after a restart. Tray menu → **Reset window position** puts it back next to the tray.
+Drag the dashboard by its right edge (or the top/bottom edge that doesn't resize it). It reopens at the same place, on the same screen, after a restart. Tray menu → **Reset window position** puts it back next to the tray.
 
 ### Turning the PC on and off from Home Assistant
 

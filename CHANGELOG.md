@@ -4,7 +4,7 @@
 
 ### Window position (fork)
 
-- Move the dashboard anywhere, on any screen: drag it by its right edge or by the top/bottom edge you don't resize from, or hold Alt and drag from anywhere on it. It reopens where you left it, including after a restart. If that screen is unplugged it goes back next to the tray until the screen returns.
+- Move the dashboard anywhere, on any screen: drag it by its right edge or by the top/bottom edge you don't resize from. It reopens where you left it, including after a restart. If that screen is unplugged it goes back next to the tray until the screen returns.
 - Tray menu → "Reset window position" puts it back next to the tray.
 
 ### Turn the PC on and off from Home Assistant (fork)

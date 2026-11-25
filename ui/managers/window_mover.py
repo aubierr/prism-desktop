@@ -1,10 +1,8 @@
 """
 Drag-to-move for the frameless dashboard (fork feature).
 
-Two ways to grab the window:
-  * the edges the user can't resize from: the right edge, and the top or
-    bottom edge opposite the resize one;
-  * Alt + drag anywhere on the window, even over tiles.
+Grab the window by the edges the user can't resize from: the right edge, and
+the top or bottom edge opposite the resize one.
 
 The move itself is handed to the OS (QWindow.startSystemMove) so it follows
 the cursor across monitors with different scaling. When it ends, the window's
@@ -17,7 +15,7 @@ merging cleanly with the upstream project.
 
 import logging
 
-from PyQt6.QtCore import QEvent, QPoint, QTimer, Qt
+from PyQt6.QtCore import QPoint, QTimer, Qt
 from PyQt6.QtWidgets import QApplication
 
 from ui import window_placement
@@ -117,21 +115,6 @@ class WindowMoveMixin:
         self.releaseMouse()
         self._on_move_settled()
         return True
-
-    def _handle_alt_drag(self, obj, event) -> bool:
-        """Called from the app-level event filter. Returns True if consumed."""
-        if (
-            event.type() == QEvent.Type.MouseButtonPress
-            and event.button() == Qt.MouseButton.LeftButton
-            and event.modifiers() & Qt.KeyboardModifier.AltModifier
-            and not self._user_moving
-            and not self._is_resizing_window
-            and not self._assist_active
-            and (obj is self or self.isAncestorOf(obj))
-        ):
-            self._start_window_move(event.globalPosition().toPoint())
-            return True
-        return False
 
     # ── End of a move ────────────────────────────────────────────────────
 
