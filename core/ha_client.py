@@ -15,21 +15,26 @@ SERVICE_CALL_TIMEOUT = 10  # seconds
 # goes into a URL path, so a hand-edited config cannot point the authenticated
 # request at another endpoint.
 CAMERA_ENTITY_RE = re.compile(r"camera\.[a-z0-9_]+")
+FLOW_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class HAClient:
     """Asynchronous client for Home Assistant REST API."""
 
-    def __init__(self, url: str = "", token: str = ""):
-        self.url = url.rstrip('/')
+    def __init__(self, url: str = "", token: str = "", fallback_url: str = ""):
+        self.url = url.rstrip('/')  # the URL requests go to; see use_url()
+        self.primary_url = self.url
+        self.fallback_url = fallback_url.rstrip('/')
         self.token = token
         self._session: Optional[aiohttp.ClientSession] = None
         self._anon_session: Optional[aiohttp.ClientSession] = None
         self.logger = logging.getLogger(__name__)
 
-    def configure(self, url: str, token: str):
-        """Update connection settings."""
+    def configure(self, url: str, token: str, fallback_url: str = ""):
+        """Update connection settings. Requests go to `url` until use_url() says otherwise."""
         self.url = url.rstrip('/')
+        self.primary_url = self.url
+        self.fallback_url = fallback_url.rstrip('/')
         self.token = token
 
         # If there's an active session, close it so a new one is spawned with new token headers
@@ -40,6 +45,10 @@ class HAClient:
             except RuntimeError:
                 pass  # No running event loop
         self._session = None
+
+    def use_url(self, url: str):
+        """Send further requests to this configured URL, the one the WebSocket reached."""
+        self.url = url.rstrip('/')
 
     @property
     def headers(self) -> dict:
@@ -162,6 +171,117 @@ class HAClient:
         except Exception as e:
             self.logger.error(f"Error fetching entities: {e}")
             return []
+
+    async def get_services(self) -> list[dict]:
+        """Fetch all available Home Assistant service domains and their services."""
+        status, data = await self._request_json("GET", "/api/services")
+        return data if status == 200 and isinstance(data, list) else []
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[dict] = None,
+        timeout: int = 10,
+    ) -> tuple[int, object]:
+        """Send an authenticated JSON request to HA. Returns (http_status, parsed_json_or_text).
+
+        Status 0 indicates a transport/client error or missing credentials.
+        """
+        if not self.url or not self.token:
+            return 0, "URL and token are required"
+        try:
+            session = self._get_session()
+            kwargs: dict = {"timeout": timeout, "allow_redirects": False}
+            if payload is not None:
+                kwargs["json"] = payload
+            async with session.request(method, f"{self.url}{path}", **kwargs) as response:
+                try:
+                    body = await response.json(content_type=None)
+                except Exception:
+                    body = await response.text()
+                return response.status, body
+        except Exception as e:
+            detail = str(e) or type(e).__name__
+            self.logger.error(f"HA request {method} {path} failed: {detail}")
+            return 0, detail
+
+    async def ws_command(self, command: dict, timeout: float = 10) -> tuple[bool, object]:
+        """Send one command over a short-lived WebSocket. Returns (success, result or error message).
+
+        For the few commands Home Assistant only offers over the WebSocket API,
+        such as entity registry lookups. Goes to the URL in use, like REST requests.
+        """
+        if not self.url or not self.token:
+            return False, "URL and token are required"
+        try:
+            return await asyncio.wait_for(self._ws_exchange(command), timeout=timeout)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError) as e:
+            detail = str(e) or type(e).__name__
+            self.logger.warning(f"HA WebSocket command {command.get('type')} failed: {detail}")
+            return False, detail
+
+    async def _ws_exchange(self, command: dict) -> tuple[bool, object]:
+        from core.ha_websocket import websocket_url
+
+        async with self._get_session().ws_connect(websocket_url(self.url)) as ws:
+            msg = await ws.receive_json()
+            if msg.get("type") != "auth_required":
+                return False, "Unexpected WebSocket greeting"
+            await ws.send_json({"type": "auth", "access_token": self.token})
+            msg = await ws.receive_json()
+            if msg.get("type") != "auth_ok":
+                return False, "Authentication failed"
+            await ws.send_json({"id": 1, **command})
+            while True:
+                msg = await ws.receive_json()
+                if msg.get("id") == 1 and msg.get("type") == "result":
+                    if msg.get("success"):
+                        return True, msg.get("result")
+                    error = msg.get("error")
+                    return False, error.get("message", "") if isinstance(error, dict) else "Command failed"
+
+    async def get_config_entries(self) -> tuple[int, object]:
+        """List Home Assistant config entries."""
+        return await self._request_json("GET", "/api/config/config_entries/entry")
+
+    async def start_config_flow(self, handler: str, show_advanced_options: bool = False) -> tuple[int, object]:
+        """Start a Home Assistant config entry flow for `handler` (e.g. 'template')."""
+        return await self._request_json(
+            "POST",
+            "/api/config/config_entries/flow",
+            {"handler": handler, "show_advanced_options": show_advanced_options},
+        )
+
+    async def continue_config_flow(self, flow_id: str, user_input: dict) -> tuple[int, object]:
+        """Submit the next step of an active Home Assistant config flow."""
+        if not isinstance(flow_id, str) or not FLOW_ID_RE.fullmatch(flow_id):
+            return 0, "Invalid flow_id"
+        return await self._request_json("POST", f"/api/config/config_entries/flow/{flow_id}", user_input)
+
+    async def abort_config_flow(self, flow_id: str) -> bool:
+        """Abort an in-progress Home Assistant config flow."""
+        if not isinstance(flow_id, str) or not FLOW_ID_RE.fullmatch(flow_id):
+            return False
+        status, _ = await self._request_json("DELETE", f"/api/config/config_entries/flow/{flow_id}")
+        return status == 200
+
+    async def start_options_flow(self, entry_id: str) -> tuple[int, object]:
+        """Start an options flow for an existing Home Assistant config entry."""
+        return await self._request_json("POST", "/api/config/config_entries/options/flow", {"handler": entry_id})
+
+    async def continue_options_flow(self, flow_id: str, user_input: dict) -> tuple[int, object]:
+        """Submit the next step of an active Home Assistant options flow."""
+        if not isinstance(flow_id, str) or not FLOW_ID_RE.fullmatch(flow_id):
+            return 0, "Invalid flow_id"
+        return await self._request_json("POST", f"/api/config/config_entries/options/flow/{flow_id}", user_input)
+
+    async def abort_options_flow(self, flow_id: str) -> bool:
+        """Abort an in-progress Home Assistant options flow."""
+        if not isinstance(flow_id, str) or not FLOW_ID_RE.fullmatch(flow_id):
+            return False
+        status, _ = await self._request_json("DELETE", f"/api/config/config_entries/options/flow/{flow_id}")
+        return status == 200
 
     async def get_config(self) -> Optional[dict]:
         """Fetch Home Assistant instance config."""

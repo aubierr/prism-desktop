@@ -42,13 +42,20 @@ class WindowMoveMixin:
 
     # ── State ────────────────────────────────────────────────────────────
 
+    def _window_move_available(self) -> bool:
+        """False on the native Wayland Glass UI stage, which places the
+        dashboard itself inside a full-screen surface."""
+        return getattr(self, '_wayland_stage', None) is None
+
     def _is_free_positioned(self) -> bool:
         """True once the user has dragged the window away from the tray."""
-        return window_placement.saved_anchor(self.config) is not None
+        return self._window_move_available() and window_placement.saved_anchor(self.config) is not None
 
     def _free_target_pos(self) -> QPoint | None:
         """Where the window belongs in free mode, clamped to a connected screen.
         None if not in free mode or the saved screen is gone (tray fallback)."""
+        if not self._window_move_available():
+            return None
         anchor = window_placement.saved_anchor(self.config)
         if anchor is None:
             return None
@@ -79,6 +86,8 @@ class WindowMoveMixin:
     def _in_move_zone(self, x: float, y: float) -> bool:
         """Edges that don't resize: right, plus top or bottom (whichever the
         resize handle isn't on)."""
+        if not self._window_move_available():
+            return False
         if x > self.width() - RESIZE_MARGIN:
             return True
         if self._is_top_anchored():

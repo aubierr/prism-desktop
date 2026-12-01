@@ -5,6 +5,7 @@ import logging
 import os
 import tempfile
 from core.utils import get_config_path
+from core.quick_search import DEFAULT_QUICK_SEARCH_SHORTCUT
 from core.token_storage import store_token, load_token
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class ConfigManager:
             },
             "shortcut": {"type": "keyboard", "value": "<ctrl>+<alt>+h"},
             "assist_shortcut": {},
+            "quick_search_shortcut": {"type": "keyboard", "value": DEFAULT_QUICK_SEARCH_SHORTCUT},
             "assist": {
                 "enabled": False,
                 "show_in_footer": True,
@@ -80,6 +82,15 @@ class ConfigManager:
                 "speaker_device_id": "",
                 "auto_listen": False,
                 "speak_replies": True,
+            },
+            "power_control": {
+                "allow_shutdown": False,
+                "allow_restart": False,
+                "allow_sleep": False,
+                "allow_hibernate": False,
+                "allow_lock": False,
+                "wol_mac": "",
+                "switch_entry_id": "",
             },
             "buttons": [],
             "welcome_shown": False,

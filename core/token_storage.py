@@ -3,16 +3,17 @@ Secure Token Storage
 
 Storage: OS keyring (GNOME Keyring, macOS Keychain, Windows Credential Locker)
 with an encrypted-file fallback: DPAPI on Windows, Fernet + machine-derived key
-elsewhere (older Windows files in the Fernet format are moved to DPAPI when
-read). A successful
-keyring store deletes the fallback file, so on load the file — when present —
-is always the freshest copy and is checked first.
+elsewhere (and on Windows if DPAPI fails). A legacy Windows file in the Fernet
+format is migrated to DPAPI when it is read. A successful keyring store deletes
+the fallback file, so on load the file — when present — is always the freshest
+copy and is checked first.
 
 The module probes the keyring once on first use and caches the result.
 """
 
 import functools
 import os
+import subprocess
 import sys
 import logging
 import platform
@@ -148,14 +149,12 @@ def _windows_machine_guid() -> str | None:
         seed, _ = winreg.QueryValueEx(key, "MachineGuid")
         winreg.CloseKey(key)
         return seed
-    except OSError:  # key or value missing
+    except (ImportError, OSError):  # no winreg, or key or value missing
         return None
 
 
 def _macos_platform_uuid() -> str | None:
     try:
-        import subprocess
-
         result = subprocess.run(
             ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
             capture_output=True,
@@ -166,7 +165,7 @@ def _macos_platform_uuid() -> str | None:
         for line in result.stdout.splitlines():
             if "IOPlatformUUID" in line:
                 return line.split('"')[-2]
-    except (OSError, subprocess.SubprocessError, IndexError):
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):  # ValueError: undecodable output
         pass
     return None
 
@@ -192,8 +191,8 @@ _MACHINE_ID_READERS = {
 def _write_private(path: Path, data: bytes) -> None:
     """Atomically write `data` to `path`, readable by the current user only.
 
-    The key is derived from the (world-readable) machine id plus the salt, so
-    file permissions are what actually keep other local users out.
+    A Fernet key is derived from the (world-readable) machine id plus the salt,
+    so for those files permissions are what actually keep other local users out.
     """
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -237,8 +236,8 @@ def _derive_key(salt: bytes) -> bytes:
 # On Windows the encrypted file is sealed with DPAPI (CryptProtectData) instead
 # of a key derived from MachineGuid, which any local program can read. DPAPI
 # keys come from the user's Windows login, so the file only opens for this
-# user on this machine. It still opens for any program running as this user:
-# like the keyring, it protects the token at rest, not from local malware.
+# user. It still opens for any program running as this user: like the keyring,
+# it protects the token at rest, not from local malware.
 
 # Marks a DPAPI file. Fernet tokens are base64 ("gAAAA..."), so they never
 # start with this.
@@ -249,6 +248,11 @@ _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 def _dpapi_call(func_name: str, data: bytes) -> bytes:
     """Run CryptProtectData or CryptUnprotectData on `data`. Raises OSError."""
+    # The platform check also tells type checkers on other systems to skip the
+    # Windows-only ctypes names below.
+    if sys.platform != "win32":
+        raise OSError("DPAPI is only available on Windows")
+
     import ctypes
     from ctypes import wintypes
 
@@ -256,6 +260,7 @@ def _dpapi_call(func_name: str, data: bytes) -> bytes:
         _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
     def blob(raw: bytes):
+        # The buffer is returned too: it must outlive the call that reads it.
         buf = ctypes.create_string_buffer(raw, len(raw))
         return DataBlob(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
 
@@ -263,13 +268,13 @@ def _dpapi_call(func_name: str, data: bytes) -> bytes:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     func = getattr(crypt32, func_name)
     func.argtypes = [
-        ctypes.POINTER(DataBlob),
-        ctypes.c_void_p,
-        ctypes.POINTER(DataBlob),
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(DataBlob),
+        ctypes.POINTER(DataBlob),  # input
+        ctypes.c_void_p,  # description
+        ctypes.POINTER(DataBlob),  # entropy
+        ctypes.c_void_p,  # reserved
+        ctypes.c_void_p,  # prompt
+        wintypes.DWORD,  # flags
+        ctypes.POINTER(DataBlob),  # output
     ]
     func.restype = wintypes.BOOL
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
@@ -317,8 +322,8 @@ def _enc_store(token: str) -> None:
             _write_private(enc_path, sealed)
             try:
                 salt_path.unlink()  # only the Fernet format needs a salt
-            except FileNotFoundError:
-                pass
+            except OSError:
+                pass  # none there, or locked: a leftover salt is harmless
             logger.info("[TokenStorage] Token stored in DPAPI-encrypted file.")
             return
 
@@ -349,6 +354,12 @@ def _enc_load() -> str:
         _tighten(enc_path)
         data = enc_path.read_bytes()
         if data.startswith(_DPAPI_MAGIC):
+            if sys.platform != "win32":
+                logger.error(
+                    "[TokenStorage] The token file is sealed with Windows DPAPI and cannot be decrypted "
+                    "on this platform."
+                )
+                return ""
             return _dpapi_unprotect(data[len(_DPAPI_MAGIC) :]).decode("utf-8")
 
         if not salt_path.exists():

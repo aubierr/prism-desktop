@@ -188,8 +188,9 @@ class AutoUpdateThread(QThread):
     def _verify_checksum(self, file_path: Path, asset_name: str, assets: list) -> bool:
         """
         Verify the download's SHA-256 against the release's SHA256SUMS asset.
-        Every release since 1.6 publishes one (see update_sha256sums.sh), so a
-        missing sums file, or one without a line for asset_name, is a failure.
+        The sums file is required: the release workflow publishes one with every
+        release. Returns False when it is missing, has no line for asset_name,
+        or lists a different hash.
         """
         sums_asset = next((a for a in assets if a["name"] in ("SHA256SUMS", "sha256sums.txt")), None)
         if not sums_asset:
@@ -403,6 +404,15 @@ def restart_app() -> None:
         # Windows: the installer (spawned in _apply_windows) relaunches the
         # app itself once it's done; don't race it by launching here too.
         logger.info("Quitting so the Windows installer can relaunch the app")
+    QApplication.quit()
+
+
+def relaunch_app() -> None:
+    """Restart the application as it is; unlike restart_app, no update is involved."""
+    # Its own session, so the new instance outlives this one's process group.
+    detach = {} if sys.platform.startswith("win") else {"start_new_session": True}
+    # With no installer running, a packaged Windows build starts itself again.
+    subprocess.Popen(_relaunch_command() or [sys.executable], **detach)
     QApplication.quit()
 
 

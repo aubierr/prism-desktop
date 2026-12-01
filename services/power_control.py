@@ -1,293 +1,729 @@
 """
-Remote power control from Home Assistant (fork feature).
+PC Power Control for Prism Desktop.
 
-Turning the PC OFF: Home Assistant calls the notify service Prism registered
-(notify.mobile_app_<pc_name>) with a command as the message, same convention
-as the official companion apps:
+Allows Home Assistant to shut down, restart, sleep, hibernate, or lock this PC
+via mobile_app push commands (`command_shutdown`, `command_restart`,
+`command_sleep`, `command_hibernate`, `command_lock`). Every command is off by
+default and must be explicitly enabled in config['power_control'].
 
-    action: notify.mobile_app_my_pc
-    data:
-      message: command_shutdown
-      data:
-        delay: 30          # optional, seconds (0-600)
-
-Commands: command_shutdown, command_restart, command_sleep, command_hibernate,
-command_lock, command_cancel (aborts a delayed shutdown/restart).
-
-Only messages delivered on the mobile_app push channel are treated as commands;
-persistent notifications never are. Nothing runs unless the user enabled
-"remote power control" in the settings (off by default).
-
-Turning the PC ON can't be done by Prism (it isn't running then): Home
-Assistant sends a Wake-on-LAN magic packet. services/power_switch.py creates
-the Home Assistant switch that does both.
+Also provides one-click creation (and update) of a Home Assistant Template
+Switch helper that powers the PC on via Wake-on-LAN and powers it off via
+remote shutdown.
 """
 
-import ipaddress
+from __future__ import annotations
+
+import asyncio
 import logging
+import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
-import threading
-import unicodedata
-from typing import Callable, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
-from core.power_command import COMMAND_PREFIX, is_command
+import psutil
+
+from services.mobile_app import _get_device_name, register_mobile_app, register_sensors
 
 logger = logging.getLogger(__name__)
 
-ACTIONS = ("shutdown", "restart", "sleep", "hibernate", "lock", "cancel")
-# Actions after which the PC is off (as far as the HA switch is concerned).
-POWER_OFF_ACTIONS = ("shutdown", "sleep", "hibernate")
-MAX_DELAY_S = 600
+POWER_ACTIONS: tuple[str, ...] = ("shutdown", "restart", "sleep", "hibernate", "lock")
 
-# Delayed sleep/hibernate/lock (and every delayed action off Windows) wait here
-# so command_cancel can stop them.
-_pending_timer: Optional[threading.Timer] = None
-_pending_lock = threading.Lock()
+# Actions that take this PC offline/suspended so HA should see logged-out immediately.
+OFFLINE_ACTIONS: frozenset[str] = frozenset({"shutdown", "restart", "sleep", "hibernate"})
+
+COMMAND_MESSAGES: dict[str, str] = {f"command_{action}": action for action in POWER_ACTIONS}
+
+_MAC_RE = re.compile(r"^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
+_VIRTUAL_IFACE_PREFIXES = (
+    "lo",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "vmnet",
+    "vboxnet",
+    "tailscale",
+    "wg",
+    "utun",
+    "tun",
+    "tap",
+    "cni",
+    "flannel",
+    "podman",
+    "zt",
+)
+
+_LINUX_COMMANDS: dict[str, tuple[list[str], ...]] = {
+    "shutdown": (["systemctl", "poweroff"], ["loginctl", "poweroff"], ["poweroff"]),
+    "restart": (["systemctl", "reboot"], ["loginctl", "reboot"], ["reboot"]),
+    "sleep": (["systemctl", "suspend"], ["loginctl", "suspend"]),
+    "hibernate": (["systemctl", "hibernate"], ["loginctl", "hibernate"]),
+    "lock": (["loginctl", "lock-session"], ["xdg-screensaver", "lock"]),
+}
+
+_MACOS_COMMANDS: dict[str, list[str]] = {
+    "shutdown": ["osascript", "-e", 'tell application "System Events" to shut down'],
+    "restart": ["osascript", "-e", 'tell application "System Events" to restart'],
+    "sleep": ["pmset", "sleepnow"],
+    "lock": ["osascript", "-e", 'tell application "System Events" to keystroke "q" using {control down, command down}'],
+}
+
+# Arguments to Windows' shutdown.exe, which is run by its full path (see _windows_shutdown_exe).
+_WINDOWS_SHUTDOWN_ARGS: dict[str, list[str]] = {
+    "shutdown": ["/s", "/t", "0"],
+    "restart": ["/r", "/t", "0"],
+    "hibernate": ["/h"],
+}
+
+# How long a system command may take. A command that times out may still be
+# running (a shutdown in progress), so no alternative command is tried after it.
+_COMMAND_TIMEOUT = 10  # seconds
+_TIMED_OUT = f"timed out after {_COMMAND_TIMEOUT} s"
+
+# Private macOS call that locks the screen at once, with no permission needed.
+# The System Events keystroke fallback needs Accessibility access.
+_MACOS_LOGIN_FRAMEWORK = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+
+# Harmless Apple Events that make macOS ask for the permission a power command
+# needs, while the user is at the screen to answer.
+_MACOS_PERMISSION_PROBES: dict[str, list[str]] = {
+    # Automation: control System Events (shut down, restart).
+    "automation": ["osascript", "-e", 'tell application "System Events" to return name'],
+    # Accessibility: send keystrokes through System Events (lock fallback).
+    "accessibility": ["osascript", "-e", 'tell application "System Events" to keystroke ""'],
+}
+MACOS_PERMISSION_FOR_ACTION: dict[str, str] = {
+    "shutdown": "automation",
+    "restart": "automation",
+    "lock": "accessibility",
+}
+_MACOS_PROBE_TIMEOUT = 120  # seconds: a person has to answer the prompt
 
 
-# ── Parsing ──────────────────────────────────────────────────────────────────
+@dataclass
+class PowerSwitchResult:
+    """Outcome of creating or updating the Home Assistant PC power switch."""
+
+    ok: bool
+    created: bool = False
+    updated: bool = False
+    entry_id: str = ""
+    switch_name: str = ""
+    mac: str = ""
+    wol_available: bool = True
+    error: str = ""
 
 
-def parse_command(payload: dict) -> Optional[tuple[str, int]]:
-    """(action, delay_seconds) for a known command, else None."""
-    if not isinstance(payload, dict):
+# ── Command parsing & permissions ─────────────────────────────────────────────
+
+
+def parse_power_command(message: object) -> Optional[str]:
+    """Map a mobile_app command message (e.g. 'command_shutdown') to an action name."""
+    if not isinstance(message, str):
         return None
-    message = payload.get("message")
-    if not is_command(message):
-        return None
-    action = message.strip().lower()[len(COMMAND_PREFIX) :]
-    if action not in ACTIONS:
-        return None
-    return action, parse_delay(payload.get("delay"))
+    return COMMAND_MESSAGES.get(message.strip().lower())
 
 
-def parse_delay(raw) -> int:
-    """Seconds, clamped to 0..MAX_DELAY_S. Anything unreadable means 0."""
-    if isinstance(raw, bool):
-        return 0
+def is_action_supported(action: str, platform_name: Optional[str] = None) -> bool:
+    """True when `action` is a valid power action supported on this OS."""
+    if action not in POWER_ACTIONS:
+        return False
+    plat = platform_name or sys.platform
+    if plat == "darwin" and action == "hibernate":
+        return False
+    return True
+
+
+def is_action_allowed(config: dict, action: str) -> bool:
+    """True only when `action` is valid and explicitly enabled in config['power_control']."""
+    if action not in POWER_ACTIONS:
+        return False
+    power_cfg = config.get("power_control")
+    if not isinstance(power_cfg, dict):
+        return False
+    return bool(power_cfg.get(f"allow_{action}", False))
+
+
+# ── OS execution ──────────────────────────────────────────────────────────────
+
+
+def _clean_linux_env() -> dict[str, str]:
+    """Strip PyInstaller/AppImage library overrides before invoking system tools."""
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.pop("LD_PRELOAD", None)
+    return env
+
+
+def _run_command(
+    cmd: list[str], env: Optional[dict[str, str]] = None, timeout: float = _COMMAND_TIMEOUT
+) -> tuple[bool, str]:
+    """Run a system power command with a bounded timeout."""
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+    }
+    if env is not None:
+        kwargs["env"] = env
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if create_no_window:
+        kwargs["creationflags"] = create_no_window
+
     try:
-        delay = int(float(raw))
-    except (TypeError, ValueError):
-        return 0
-    return max(0, min(MAX_DELAY_S, delay))
+        res = subprocess.run(cmd, **kwargs)
+    except subprocess.TimeoutExpired:
+        return False, _TIMED_OUT
+    except OSError as exc:
+        return False, str(exc)
+    except subprocess.SubprocessError as exc:
+        return False, str(exc)
+
+    if res.returncode == 0:
+        return True, ""
+    detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+    return False, detail
 
 
-# ── Platform commands ────────────────────────────────────────────────────────
+def _windows_shutdown_exe() -> str:
+    """Full path to shutdown.exe, so no shutdown.exe in the app or current folder runs instead."""
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return os.path.join(system_root, "System32", "shutdown.exe")
 
 
-def os_command(action: str, delay: int, platform: str = sys.platform) -> Optional[list]:
-    """Shell command for an action, or None when it is done another way
-    (Win32 API call) or isn't supported on this OS.
+def _execute_windows(action: str) -> tuple[bool, str]:
+    if action in _WINDOWS_SHUTDOWN_ARGS:
+        return _run_command([_windows_shutdown_exe(), *_WINDOWS_SHUTDOWN_ARGS[action]])
+    import ctypes
 
-    Only Windows shutdown/restart take a native delay (and show Windows' own
-    countdown, cancellable with `shutdown /a`); other delays are handled by
-    a timer in execute().
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return False, "Windows API unavailable"
+    if action == "lock":
+        ok = bool(windll.user32.LockWorkStation())
+        return (True, "") if ok else (False, "LockWorkStation failed")
+    if action == "sleep":
+        # bHibernate=False, bForce=False, bWakeupEventsDisabled=False
+        ok = bool(windll.powrprof.SetSuspendState(0, 0, 0))
+        return (True, "") if ok else (False, "SetSuspendState failed")
+    return False, f"Unsupported action: {action}"
+
+
+def _execute_linux(action: str) -> tuple[bool, str]:
+    candidates = _LINUX_COMMANDS.get(action, ())
+    env = _clean_linux_env()
+    search_path = env.get("PATH")
+    errors: list[str] = []
+    for cmd in candidates:
+        exe = shutil.which(cmd[0], path=search_path)
+        if not exe:
+            continue
+        ok, detail = _run_command([exe, *cmd[1:]], env=env)
+        if ok or detail == _TIMED_OUT:
+            return ok, detail
+        # Present but refused (no session for loginctl, polkit, ...): try the next one.
+        errors.append(f"{cmd[0]}: {detail}")
+    if errors:
+        return False, "; ".join(errors)
+    return False, f"No supported system command found for '{action}'"
+
+
+def _macos_lock_function() -> Optional[Any]:
+    """login.framework's SACLockScreenImmediate, or None if this macOS doesn't have it.
+
+    CDLL rather than a file check: recent macOS keeps system frameworks only in
+    the dyld shared cache, where dlopen finds them but the file doesn't exist.
     """
-    if platform == "win32":
-        return {
-            "shutdown": ["shutdown", "/s", "/t", str(delay)],
-            "restart": ["shutdown", "/r", "/t", str(delay)],
-            "hibernate": ["shutdown", "/h"],
-            "cancel": ["shutdown", "/a"],
-        }.get(action)
-    if platform == "darwin":
-        return {
-            "shutdown": ["osascript", "-e", 'tell application "System Events" to shut down'],
-            "restart": ["osascript", "-e", 'tell application "System Events" to restart'],
-            "sleep": ["pmset", "sleepnow"],
-            "lock": ["pmset", "displaysleepnow"],
-        }.get(action)
-    return {
-        "shutdown": ["systemctl", "poweroff"],
-        "restart": ["systemctl", "reboot"],
-        "sleep": ["systemctl", "suspend"],
-        "hibernate": ["systemctl", "hibernate"],
-        "lock": ["loginctl", "lock-session"],
-    }.get(action)
-
-
-def native_delay(action: str, platform: str = sys.platform) -> bool:
-    return platform == "win32" and action in ("shutdown", "restart")
-
-
-def is_supported(action: str, platform: str = sys.platform) -> bool:
-    if action == "cancel":
-        return True
-    if platform == "win32" and action in ("sleep", "lock"):
-        return True
-    return os_command(action, 0, platform) is not None
-
-
-def _win_sleep():
     import ctypes
 
-    # SetSuspendState(hibernate=False, force=False, disableWakeEvent=False).
-    # Note: Windows hibernates instead when hibernation is enabled.
-    ctypes.windll.powrprof.SetSuspendState(False, False, False)
-
-
-def _win_lock():
-    import ctypes
-
-    ctypes.windll.user32.LockWorkStation()
-
-
-def _run_now(action: str, delay: int = 0):
-    if sys.platform == "win32" and action == "sleep":
-        _win_sleep()
-        return
-    if sys.platform == "win32" and action == "lock":
-        _win_lock()
-        return
-    cmd = os_command(action, delay)
-    if cmd is None:
-        logger.warning(f"[Power] '{action}' is not supported on this system")
-        return
-    kwargs = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, **kwargs)
-    if res.returncode != 0:
-        logger.warning(f"[Power] {' '.join(cmd)} exited with {res.returncode}: {res.stderr.strip()}")
-
-
-def _cancel_pending() -> bool:
-    global _pending_timer
-    with _pending_lock:
-        timer, _pending_timer = _pending_timer, None
-    if timer:
-        timer.cancel()
-        return True
-    return False
-
-
-def _run_logged(runner, action: str):
     try:
-        runner(action, 0)
-    except Exception as e:
-        logger.error(f"[Power] Delayed '{action}' failed: {e}")
+        lock = ctypes.CDLL(_MACOS_LOGIN_FRAMEWORK).SACLockScreenImmediate
+    except (OSError, AttributeError) as exc:
+        logger.info(f"[PowerControl] SACLockScreenImmediate unavailable ({exc}); using System Events")
+        return None
+    lock.restype = ctypes.c_int
+    lock.argtypes = []
+    return lock
 
 
-def execute(action: str, delay: int = 0, runner: Callable[[str, int], None] = _run_now) -> None:
-    """Carry out an action. Never raises (logs instead)."""
-    global _pending_timer
-    try:
-        if action == "cancel":
-            _cancel_pending()
-            if sys.platform == "win32":
-                runner("cancel", 0)  # aborts Windows' own shutdown countdown
-            logger.info("[Power] Pending power action cancelled")
-            return
-
-        _cancel_pending()
-        if delay and not native_delay(action):
-            timer = threading.Timer(delay, _run_logged, args=(runner, action))
-            timer.daemon = True
-            with _pending_lock:
-                _pending_timer = timer
-            timer.start()
-            logger.info(f"[Power] '{action}' scheduled in {delay}s")
-            return
-
-        logger.info(f"[Power] Running '{action}' (delay {delay}s)")
-        runner(action, delay)
-    except Exception as e:
-        logger.error(f"[Power] '{action}' failed: {e}")
+def _lock_macos_immediately() -> bool:
+    """Lock the screen at once without any permission. False if unavailable or failed."""
+    lock = _macos_lock_function()
+    return lock is not None and lock() == 0
 
 
-# ── Wake-on-LAN helper ───────────────────────────────────────────────────────
+def _execute_macos(action: str) -> tuple[bool, str]:
+    if action == "hibernate":
+        return False, "Hibernate is not supported on macOS"
+    if action == "lock" and _lock_macos_immediately():
+        return True, ""
+    cmd = _MACOS_COMMANDS.get(action)
+    if not cmd:
+        return False, f"Unsupported action: {action}"
+    return _run_command(cmd)
 
 
-def local_ip_towards(ha_url: str) -> Optional[str]:
-    """IP address of the network interface this PC uses to reach Home Assistant.
-    A UDP connect sends no packet; it only picks the route."""
+def execute_power_action(action: str, platform_name: Optional[str] = None) -> tuple[bool, str]:
+    """Execute a local power action synchronously. Call from an executor thread."""
+    if action not in POWER_ACTIONS:
+        return False, f"Unknown power action: {action}"
+    plat = platform_name or sys.platform
+    logger.info(f"[PowerControl] Executing power action '{action}' on {plat}")
+    if plat == "win32":
+        return _execute_windows(action)
+    if plat == "darwin":
+        return _execute_macos(action)
+    return _execute_linux(action)
+
+
+def macos_permission_needed(action: str, platform_name: Optional[str] = None) -> Optional[str]:
+    """The macOS permission ('automation' or 'accessibility') `action` needs; None if none."""
+    if (platform_name or sys.platform) != "darwin":
+        return None
+    permission = MACOS_PERMISSION_FOR_ACTION.get(action)
+    if permission == "accessibility" and _macos_lock_function() is not None:
+        return None  # locks without the System Events keystroke
+    return permission
+
+
+def request_macos_permission(permission: str) -> tuple[bool, str]:
+    """Make macOS ask for `permission` now and report whether Prism has it.
+
+    Blocks until the user answers the prompt (up to two minutes): call it off the
+    GUI thread. With the permission already given or denied, it returns at once.
+    """
+    cmd = _MACOS_PERMISSION_PROBES.get(permission)
+    if not cmd:
+        return False, f"Unknown permission: {permission}"
+    return _run_command(cmd, timeout=_MACOS_PROBE_TIMEOUT)
+
+
+# ── MAC address detection & validation ────────────────────────────────────────
+
+
+def normalize_mac(raw: object) -> Optional[str]:
+    """Validate and normalize a MAC address to uppercase colon-separated form."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not _MAC_RE.fullmatch(cleaned):
+        return None
+    normalized = cleaned.replace("-", ":").upper()
+    if normalized in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+        return None
+    return normalized
+
+
+def _route_local_ip(ha_url: str) -> Optional[str]:
+    """Find the local IPv4 address used to route to Home Assistant (sends no traffic)."""
+    if not ha_url:
+        return None
     try:
         parts = urlsplit(ha_url)
         host = parts.hostname
-        port = parts.port or (443 if parts.scheme == "https" else 8123)
-    except ValueError:
+        if not host:
+            return None
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((host, port))
+            return sock.getsockname()[0]
+    except Exception:
         return None
-    if not host:
-        return None
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect((host, port))
-            ip = s.getsockname()[0]
-    except OSError:
-        return None
-    return None if ip.startswith("0.") else ip
 
 
-def normalize_mac(raw) -> Optional[str]:
-    """'aa-bb-cc-dd-ee-ff' / 'aabb.ccdd.eeff' → 'AA:BB:CC:DD:EE:FF'."""
-    if not isinstance(raw, str):
+def _is_virtual_iface(name: str) -> bool:
+    low = name.lower()
+    return any(low.startswith(prefix) for prefix in _VIRTUAL_IFACE_PREFIXES)
+
+
+def _iface_mac(addrs: list) -> Optional[str]:
+    af_link = getattr(psutil, "AF_LINK", None)
+    if af_link is None:
         return None
-    hexdigits = re.sub(r"[-:.]", "", raw.strip()).upper()
-    if not re.fullmatch(r"[0-9A-F]{12}", hexdigits) or hexdigits == "0" * 12:
-        return None
-    return ":".join(hexdigits[i : i + 2] for i in range(0, 12, 2))
-
-
-def find_mac_for_ip(if_addrs: dict, ip: str) -> Optional[str]:
-    """MAC of the interface holding `ip`, from psutil.net_if_addrs()-shaped data."""
-    import psutil
-
-    for addrs in if_addrs.values():
-        if not any(getattr(a, "address", None) == ip for a in addrs):
-            continue
-        for a in addrs:
-            if a.family == psutil.AF_LINK:
-                mac = normalize_mac(a.address)
-                if mac:
-                    return mac
+    for addr in addrs:
+        if addr.family == af_link:
+            mac = normalize_mac(addr.address)
+            if mac:
+                return mac
     return None
 
 
-def find_netmask_for_ip(if_addrs: dict, ip: str) -> Optional[str]:
-    for addrs in if_addrs.values():
-        for a in addrs:
-            if getattr(a, "address", None) == ip and getattr(a, "netmask", None):
-                return a.netmask
-    return None
+def _iface_ipv4s(addrs: list) -> list[str]:
+    return [addr.address for addr in addrs if addr.family == socket.AF_INET and addr.address]
 
 
-def network_identity(ha_url: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """(ip, mac, netmask) of the interface used to reach Home Assistant."""
-    import psutil
-
-    ip = local_ip_towards(ha_url)
-    if not ip:
-        return None, None, None
+def detect_mac_address(ha_url: str = "") -> Optional[str]:
+    """Detect the MAC address of the active NIC used to reach Home Assistant."""
     try:
         if_addrs = psutil.net_if_addrs()
-    except Exception:
-        return ip, None, None
-    return ip, find_mac_for_ip(if_addrs, ip), find_netmask_for_ip(if_addrs, ip)
+        if_stats = psutil.net_if_stats()
+    except Exception as exc:
+        logger.warning(f"[PowerControl] Failed to enumerate network interfaces: {exc}")
+        return None
+
+    route_ip = _route_local_ip(ha_url)
+    if route_ip:
+        for addrs in if_addrs.values():
+            if route_ip in _iface_ipv4s(addrs):
+                mac = _iface_mac(addrs)
+                if mac:
+                    return mac
+
+    fallback: Optional[str] = None
+    for name, addrs in if_addrs.items():
+        stat = if_stats.get(name)
+        if stat is not None and not stat.isup:
+            continue
+        mac = _iface_mac(addrs)
+        if not mac:
+            continue
+        ipv4s = [ip for ip in _iface_ipv4s(addrs) if not ip.startswith(("127.", "169.254."))]
+        if ipv4s and not _is_virtual_iface(name):
+            return mac
+        if fallback is None and not _is_virtual_iface(name):
+            fallback = mac
+    return fallback
 
 
-def ha_slugify(text: str) -> str:
-    """Close enough to homeassistant.util.slugify for device names."""
-    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
-    text = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-    return text or "unknown"
+# ── Home Assistant switch creation / update ───────────────────────────────────
 
 
-def notify_service_name(device_name: str) -> str:
-    return f"notify.mobile_app_{ha_slugify(device_name)}"
+def slugify_ha(name: str) -> str:
+    """Convert a device or entity name to a Home Assistant object_id slug."""
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return slug or "prism_desktop"
 
 
-def broadcast_for(ip: Optional[str], netmask: Optional[str] = None) -> Optional[str]:
-    """Directed broadcast of the PC's local network (/24 if the mask is unknown),
-    or None for a non-private address."""
+def resolve_notify_service(device_name: str, services: list[dict]) -> str:
+    """Resolve this PC's `notify.mobile_app_*` service name from HA's service list."""
+    expected = f"mobile_app_{slugify_ha(device_name)}"
+    notify_services: dict[str, Any] = {}
+    for entry in services:
+        if isinstance(entry, dict) and entry.get("domain") == "notify":
+            svc_map = entry.get("services")
+            if isinstance(svc_map, dict):
+                notify_services = svc_map
+            break
+
+    if expected in notify_services:
+        return f"notify.{expected}"
+    for name in notify_services:
+        if name.startswith("mobile_app_") and slugify_ha(name) == expected:
+            return f"notify.{name}"
+    return f"notify.{expected}"
+
+
+def resolve_logged_in_entity(device_name: str, entities: list[dict]) -> str:
+    """Resolve this PC's `sensor.*_logged_in` entity id from HA's states."""
+    expected = f"sensor.{slugify_ha(device_name)}_logged_in"
+    for entry in entities:
+        eid = entry.get("entity_id", "") if isinstance(entry, dict) else ""
+        if isinstance(eid, str) and eid == expected:
+            return eid
+    return expected
+
+
+# Logged-in sensors of any Prism PC: ours, ours from an older registration
+# (Home Assistant appends _2, _3 ... to a repeated name), or another PC's.
+_LOGGED_IN_ENTITY_RE = re.compile(r"^sensor\.\w*logged_in(?:_\d+)?$")
+
+
+async def find_logged_in_entity(ha_client: Any, webhook_id: str, device_name: str, entities: list[dict]) -> str:
+    """This PC's logged_in sensor, found by its registry unique_id; else resolve_logged_in_entity's guess.
+
+    A PC that registered again (for example after a Home Assistant URL change in
+    an older version) leaves the old, dead sensor at the expected entity id, and
+    the current one gets a _2 suffix. Only the unique_id, "<webhook_id>_logged_in",
+    tells them apart.
+    """
+    candidates = [
+        eid
+        for entry in entities
+        if isinstance(entry, dict)
+        and isinstance(eid := entry.get("entity_id"), str)
+        and _LOGGED_IN_ENTITY_RE.fullmatch(eid)
+    ]
+    if webhook_id and candidates:
+        ok, result = await ha_client.ws_command(
+            {"type": "config/entity_registry/get_entries", "entity_ids": candidates}
+        )
+        if ok and isinstance(result, dict):
+            wanted = f"{webhook_id}_logged_in"
+            for eid, reg in result.items():
+                if isinstance(reg, dict) and reg.get("platform") == "mobile_app" and reg.get("unique_id") == wanted:
+                    return eid
+        else:
+            logger.warning("[PowerControl] Entity registry lookup failed; using the expected sensor name")
+    return resolve_logged_in_entity(device_name, entities)
+
+
+def has_wake_on_lan_service(services: list[dict]) -> bool:
+    """True if Home Assistant has the `wake_on_lan.send_magic_packet` service loaded."""
+    for entry in services:
+        if isinstance(entry, dict) and entry.get("domain") == "wake_on_lan":
+            svc_map = entry.get("services")
+            return isinstance(svc_map, dict) and "send_magic_packet" in svc_map
+    return False
+
+
+def _schema_field_names(data_schema: object) -> set[str]:
+    if not isinstance(data_schema, list):
+        return set()
+    return {item["name"] for item in data_schema if isinstance(item, dict) and isinstance(item.get("name"), str)}
+
+
+def build_switch_form_data(
+    data_schema: object,
+    *,
+    name: Optional[str],
+    state_template: str,
+    turn_on: list[dict[str, Any]],
+    turn_off: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build the Template Switch config/options form submission matching HA's schema."""
+    fields = _schema_field_names(data_schema)
+
+    state_key = "state" if ("state" in fields and "value_template" not in fields) else "value_template"
+    turn_on_key = "on_action" if ("on_action" in fields and "turn_on" not in fields) else "turn_on"
+    turn_off_key = "off_action" if ("off_action" in fields and "turn_off" not in fields) else "turn_off"
+
+    payload: dict[str, Any] = {
+        state_key: state_template,
+        turn_on_key: turn_on,
+        turn_off_key: turn_off,
+    }
+    if name is not None and (not fields or "name" in fields):
+        payload["name"] = name
+    return payload
+
+
+def _format_ha_error(status: int, data: object, fallback: str) -> str:
+    if status in (401, 403):
+        return "Home Assistant rejected the request (admin token required)"
+    if status == 404:
+        return "Home Assistant Template helper API is unavailable"
+    if status == 0:
+        return str(data) if data else fallback
+    if isinstance(data, dict):
+        errors = data.get("errors")
+        if isinstance(errors, dict) and errors:
+            return ", ".join(f"{k}: {v}" for k, v in errors.items())
+        msg = data.get("message")
+        if isinstance(msg, str) and msg:
+            return msg
+    return f"{fallback} (HTTP {status})"
+
+
+async def _config_entry_exists(ha_client: Any, entry_id: str) -> bool:
+    if not entry_id:
+        return False
+    status, data = await ha_client.get_config_entries()
+    if status != 200 or not isinstance(data, list):
+        return False
+    return any(isinstance(item, dict) and item.get("entry_id") == entry_id for item in data)
+
+
+async def _create_switch_via_config_flow(
+    ha_client: Any,
+    *,
+    name: str,
+    state_template: str,
+    turn_on: list[dict[str, Any]],
+    turn_off: list[dict[str, Any]],
+) -> tuple[bool, str, str]:
+    """Run HA's `template` → `switch` config flow. Returns (ok, entry_id, error)."""
+    status, start = await ha_client.start_config_flow("template")
+    if status != 200 or not isinstance(start, dict) or not start.get("flow_id"):
+        return False, "", _format_ha_error(status, start, "Could not start Template helper flow")
+
+    flow_id = str(start["flow_id"])
     try:
-        addr = ipaddress.IPv4Address(ip)
-        net = ipaddress.IPv4Network(f"{addr}/{netmask or 24}", strict=False)
-    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, TypeError, ValueError):
-        return None
-    if not addr.is_private or net.prefixlen >= 31:
-        return None
-    return str(net.broadcast_address)
+        step = start
+        if step.get("type") == "menu":
+            menu_options = step.get("menu_options")
+            if isinstance(menu_options, (list, dict)) and "switch" not in menu_options:
+                await ha_client.abort_config_flow(flow_id)
+                return False, "", "Home Assistant does not offer a Template Switch helper"
+            status, step = await ha_client.continue_config_flow(flow_id, {"next_step_id": "switch"})
+            if status != 200 or not isinstance(step, dict):
+                await ha_client.abort_config_flow(flow_id)
+                return False, "", _format_ha_error(status, step, "Could not select Template Switch step")
+
+        form_data = build_switch_form_data(
+            step.get("data_schema"),
+            name=name,
+            state_template=state_template,
+            turn_on=turn_on,
+            turn_off=turn_off,
+        )
+        status, final = await ha_client.continue_config_flow(flow_id, form_data)
+        if status == 200 and isinstance(final, dict) and final.get("type") == "create_entry":
+            result_obj = final.get("result")
+            entry_id = str(result_obj.get("entry_id", "")) if isinstance(result_obj, dict) else ""
+            return True, entry_id, ""
+
+        await ha_client.abort_config_flow(flow_id)
+        return False, "", _format_ha_error(status, final, "Could not create Home Assistant switch")
+    except Exception as exc:
+        await ha_client.abort_config_flow(flow_id)
+        return False, "", str(exc) or type(exc).__name__
+
+
+async def _update_switch_via_options_flow(
+    ha_client: Any,
+    entry_id: str,
+    *,
+    state_template: str,
+    turn_on: list[dict[str, Any]],
+    turn_off: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Update an existing Template Switch config entry via its options flow."""
+    status, step = await ha_client.start_options_flow(entry_id)
+    if status != 200 or not isinstance(step, dict) or not step.get("flow_id"):
+        return False, _format_ha_error(status, step, "Could not open switch options flow")
+
+    flow_id = str(step["flow_id"])
+    try:
+        form_data = build_switch_form_data(
+            step.get("data_schema"),
+            name=None,
+            state_template=state_template,
+            turn_on=turn_on,
+            turn_off=turn_off,
+        )
+        status, final = await ha_client.continue_options_flow(flow_id, form_data)
+        if status == 200 and isinstance(final, dict) and final.get("type") == "create_entry":
+            return True, ""
+        await ha_client.abort_options_flow(flow_id)
+        return False, _format_ha_error(status, final, "Could not update Home Assistant switch")
+    except Exception as exc:
+        await ha_client.abort_options_flow(flow_id)
+        return False, str(exc) or type(exc).__name__
+
+
+def _resolve_target_mac(mac_address: Optional[str], config: dict, ha_url: str) -> tuple[Optional[str], str]:
+    raw_input = (mac_address or "").strip()
+    if raw_input:
+        mac = normalize_mac(raw_input)
+        if not mac:
+            return None, "Invalid MAC address (expected XX:XX:XX:XX:XX:XX)"
+        return mac, ""
+    saved_mac = normalize_mac(config.get("power_control", {}).get("wol_mac", ""))
+    if saved_mac:
+        return saved_mac, ""
+    detected = detect_mac_address(ha_url)
+    if detected:
+        return detected, ""
+    return None, "Could not detect MAC address — enter it manually"
+
+
+async def _ensure_mobile_app_registered(ha_url: str, ha_token: str, config: dict, save_config_fn: Callable[[], None]):
+    webhook_id = config.get("mobile_app", {}).get("webhook_id", "")
+    if webhook_id:
+        return webhook_id
+    webhook_id = await register_mobile_app(ha_url, ha_token, config, save_config_fn)
+    if webhook_id:
+        await register_sensors(ha_url, webhook_id)
+    return webhook_id
+
+
+async def create_ha_power_switch(
+    ha_client: Any,
+    config: dict,
+    save_config_fn: Callable[[], None],
+    *,
+    mac_address: Optional[str] = None,
+    switch_name: Optional[str] = None,
+) -> PowerSwitchResult:
+    """Create (or update) an on/off PC switch in Home Assistant and enable remote shutdown.
+
+    On  -> wake_on_lan.send_magic_packet with this PC's MAC address
+    Off -> notify.mobile_app_<device> with message 'command_shutdown'
+    State -> {{ is_state('sensor.<device>_logged_in', 'logged-in') }}
+    """
+    ha_url = getattr(ha_client, "url", "") or config.get("home_assistant", {}).get("url", "")
+    ha_token = getattr(ha_client, "token", "") or config.get("home_assistant", {}).get("token", "")
+    if not ha_url or not ha_token:
+        return PowerSwitchResult(ok=False, error="Configure and save Home Assistant URL and token first")
+
+    # MAC detection follows the route to the primary (usually LAN) URL, not a fallback over VPN or internet.
+    lan_url = config.get("home_assistant", {}).get("url", "") or ha_url
+    # Off the event loop: finding the route resolves the hostname, which can block for seconds.
+    mac, mac_error = await asyncio.to_thread(_resolve_target_mac, mac_address, config, lan_url)
+    if not mac:
+        return PowerSwitchResult(ok=False, error=mac_error)
+
+    webhook_id = await _ensure_mobile_app_registered(ha_url, ha_token, config, save_config_fn)
+    if not webhook_id:
+        return PowerSwitchResult(ok=False, error="Could not register this PC with Home Assistant")
+
+    device_name = config.get("mobile_app", {}).get("device_name") or _get_device_name()
+    target_name = (switch_name or device_name).strip() or "Prism Desktop"
+
+    services = await ha_client.get_services()
+    entities = await ha_client.get_entities()
+    notify_service = resolve_notify_service(device_name, services)
+    logged_in_entity = await find_logged_in_entity(ha_client, webhook_id, device_name, entities)
+    wol_available = has_wake_on_lan_service(services)
+
+    state_template = f"{{{{ is_state('{logged_in_entity}', 'logged-in') }}}}"
+    turn_on = [{"action": "wake_on_lan.send_magic_packet", "data": {"mac": mac}}]
+    turn_off = [{"action": notify_service, "data": {"message": "command_shutdown"}}]
+
+    existing_entry_id = str(config.get("power_control", {}).get("switch_entry_id", "") or "")
+    created = False
+    updated = False
+    entry_id = existing_entry_id
+
+    if existing_entry_id and await _config_entry_exists(ha_client, existing_entry_id):
+        ok, err = await _update_switch_via_options_flow(
+            ha_client,
+            existing_entry_id,
+            state_template=state_template,
+            turn_on=turn_on,
+            turn_off=turn_off,
+        )
+        if not ok:
+            return PowerSwitchResult(ok=False, mac=mac, wol_available=wol_available, error=err)
+        updated = True
+    else:
+        ok, entry_id, err = await _create_switch_via_config_flow(
+            ha_client,
+            name=target_name,
+            state_template=state_template,
+            turn_on=turn_on,
+            turn_off=turn_off,
+        )
+        if not ok:
+            return PowerSwitchResult(ok=False, mac=mac, wol_available=wol_available, error=err)
+        created = True
+
+    power_cfg = config.setdefault("power_control", {})
+    power_cfg["allow_shutdown"] = True
+    # The switch's state template reads the logged_in sensor, so it must be sent.
+    config.setdefault("mobile_app", {})["send_logged_in"] = True
+    power_cfg["wol_mac"] = mac
+    if entry_id:
+        power_cfg["switch_entry_id"] = entry_id
+    save_config_fn()
+
+    # No device name or MAC address here: prism.log gets shared in bug reports.
+    logger.info(
+        "[PowerControl] Home Assistant switch %s; remote shutdown enabled",
+        "updated" if updated else "created",
+    )
+    return PowerSwitchResult(
+        ok=True,
+        created=created,
+        updated=updated,
+        entry_id=entry_id,
+        switch_name=target_name,
+        mac=mac,
+        wol_available=wol_available,
+    )

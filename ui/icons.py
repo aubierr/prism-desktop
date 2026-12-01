@@ -224,7 +224,7 @@ def fetch_mdi_mapping_worker():
         with open(mapping_file, 'w', encoding='utf-8') as f:
             json.dump(mapping, f)
 
-        logger.info(f"Saved {len(mapping)} icons to {mapping_file}")
+        logger.info(f"Saved {len(mapping)} icons to {MDI_MAPPING_FILE}")
         _mdi_cache = mapping
         icon_signals.mapping_loaded.emit()
     except Exception as e:
