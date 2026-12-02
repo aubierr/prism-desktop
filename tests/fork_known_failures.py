@@ -1,9 +1,10 @@
-"""Fork: upstream's tests that fail on Windows, on upstream's own code too.
+"""Fork: upstream's tests that fail on upstream's own code too.
 
-Upstream's suite is written for Linux (Wayland, file modes, fonts of the
-pixel snapshots). On Windows these are marked xfail, not strict, so the fork's
-CI shows its own regressions without hiding these: an upstream fix turns them
-into XPASS. Loaded with ``-p fork_known_failures`` from tests/.
+Upstream's suite is written for Linux (Wayland, file modes) and its pixel
+snapshots were rendered on the maintainer's machine. These are marked xfail,
+not strict, so the fork's CI shows its own regressions without hiding these:
+an upstream fix turns them into XPASS. Loaded with ``-p fork_known_failures``
+from tests/.
 """
 
 import sys
@@ -35,14 +36,16 @@ WINDOWS_KNOWN_FAILURES = (
     "ui/test_styles.py::test_font_sizes_can_be_embedded_in_stylesheet",
     "ui/test_theme_manager.py::test_windows_registry_failure_defaults_dark",
 )
-# Pixel baselines are rendered on Linux; Windows fonts differ.
-WINDOWS_KNOWN_FAILING_FILES = ("ui/test_render_snapshots.py",)
+# Fakes sys.platform == "win32" on Linux, then build_info reads
+# subprocess.CREATE_NO_WINDOW, which only exists on Windows.
+LINUX_KNOWN_FAILURES = ("ui/test_dashboard.py::test_glass_without_native_blur[win32]",)
+# Pixel baselines depend on the fonts of the machine that wrote them.
+KNOWN_FAILING_FILES = ("ui/test_render_snapshots.py",)
 
 
 def pytest_collection_modifyitems(config, items):
-    if sys.platform != "win32":
-        return
-    marker = pytest.mark.xfail(reason="fails on Windows in upstream too", strict=False)
+    known = {"win32": WINDOWS_KNOWN_FAILURES, "linux": LINUX_KNOWN_FAILURES}.get(sys.platform, ())
+    marker = pytest.mark.xfail(reason="fails on upstream's code too", strict=False)
     for item in items:
-        if item.nodeid in WINDOWS_KNOWN_FAILURES or item.nodeid.split("::")[0] in WINDOWS_KNOWN_FAILING_FILES:
+        if item.nodeid in known or item.nodeid.split("::")[0] in KNOWN_FAILING_FILES:
             item.add_marker(marker)

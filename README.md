@@ -228,7 +228,7 @@ cd tests
 python -m pytest -p fork_known_failures
 ```
 
-The suite is upstream's, plus the fork's own tests. It is written for Linux: on Windows, `-p fork_known_failures` marks the tests that fail there in upstream too as expected failures. The tests never touch your real `config.json`, token or keyring. They also run on GitHub Actions (Linux, Windows, macOS) for every push.
+The suite is upstream's, plus the fork's own tests. `-p fork_known_failures` marks the tests that fail on upstream's own code too (Linux-only tests on Windows, pixel snapshots tied to the maintainer's fonts) as expected failures. The tests never touch your real `config.json`, token or keyring. They also run on GitHub Actions (Linux, Windows, macOS) for every push.
  
 ---
  
