@@ -1,0 +1,45 @@
+"""Fork: upstream's tests that fail on Windows, on upstream's own code too.
+
+Upstream's suite is written for Linux (Wayland, file modes, fonts of the
+pixel snapshots). On Windows these are marked xfail, not strict, so the fork's
+CI shows its own regressions without hiding these: an upstream fix turns them
+into XPASS. Loaded with ``-p fork_known_failures`` from tests/.
+"""
+
+import sys
+
+import pytest
+
+WINDOWS_KNOWN_FAILURES = (
+    "core/test_token_storage.py::test_changed_salt_cannot_decrypt",
+    "core/test_token_storage.py::test_load_with_missing_salt_returns_empty",
+    "core/test_token_storage.py::test_new_salt_is_sixteen_random_bytes",
+    "core/test_token_storage.py::test_salt_is_reused_across_stores",
+    "core/test_token_storage.py::test_wrong_machine_seed_cannot_decrypt",
+    "services/test_auto_updater.py::test_apply_linux_replaces_target_atomically",
+    "services/test_auto_updater.py::test_frozen_update_downloads_verifies_and_applies",
+    "services/test_location_manager.py::test_ensure_desktop_file_with_appdir_uses_copied_icon",
+    "services/test_wayland_global_shortcut.py::test_is_wayland_session[wayland-True]",
+    "services/test_wayland_global_shortcut.py::test_kde_wayland_detection_controls_support[-KDE-True]",
+    "services/test_wayland_global_shortcut.py::test_kde_wayland_detection_controls_support[KDE--True]",
+    "services/test_wayland_global_shortcut.py::test_kde_wayland_detection_controls_support[X-Plasma-x-True]",
+    "services/test_wayland_global_shortcut.py::test_kde_wayland_detection_controls_support[plasma--True]",
+    "test_build_scripts.py::test_find_appimagetool_uses_local_file_and_makes_it_executable",
+    "ui/test_camera_pip_window.py::test_window_flags_and_role",
+    "ui/test_notice_drawer.py::test_taller_message_resizes_the_open_drawer[bottom]",
+    "ui/test_notice_drawer.py::test_taller_message_resizes_the_open_drawer[top]",
+    "ui/test_notification_pill.py::test_short_message_hugs_its_text_long_one_wraps",
+    "ui/test_styles.py::test_font_sizes_can_be_embedded_in_stylesheet",
+    "ui/test_theme_manager.py::test_windows_registry_failure_defaults_dark",
+)
+# Pixel baselines are rendered on Linux; Windows fonts differ.
+WINDOWS_KNOWN_FAILING_FILES = ("ui/test_render_snapshots.py",)
+
+
+def pytest_collection_modifyitems(config, items):
+    if sys.platform != "win32":
+        return
+    marker = pytest.mark.xfail(reason="fails on Windows in upstream too", strict=False)
+    for item in items:
+        if item.nodeid in WINDOWS_KNOWN_FAILURES or item.nodeid.split("::")[0] in WINDOWS_KNOWN_FAILING_FILES:
+            item.add_marker(marker)

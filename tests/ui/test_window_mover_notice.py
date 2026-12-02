@@ -1,4 +1,4 @@
-"""Moving the window while a notice is out (fork feature on upstream's notice drawer)."""
+"""Moving the window while a notice is out, and the option off (fork tests on top of test_window_mover.py)."""
 
 import pytest
 from PyQt6.QtCore import QPoint
@@ -73,31 +73,6 @@ def test_reset_with_a_notice_out(dashboard, monkeypatch):
     assert window_placement.saved_anchor(dashboard.config) is None
     assert not dashboard.notice_center.drawer.anchored_top
     assert dashboard.y() + dashboard.height() == bottom
-
-
-def test_click_without_drag_keeps_the_window_on_the_tray(dashboard, monkeypatch):
-    manual_move(dashboard, monkeypatch, dashboard.pos())
-    assert window_placement.saved_anchor(dashboard.config) is None
-    assert not dashboard._is_free_positioned()
-
-
-def test_notices_are_held_while_dragging(dashboard, monkeypatch):
-    monkeypatch.setattr(dashboard, "windowHandle", lambda: None)
-    monkeypatch.setattr(dashboard, "grabMouse", lambda: None)
-    monkeypatch.setattr(dashboard, "releaseMouse", lambda: None)
-    dashboard._start_window_move(dashboard.geometry().bottomRight())
-    assert dashboard.notice_center._held
-    dashboard._end_manual_move()
-    assert not dashboard.notice_center._held
-
-
-def test_a_new_drag_keeps_ignoring_focus_loss(dashboard, monkeypatch):
-    manual_move(dashboard, monkeypatch, QPoint(60, 20))
-    assert dashboard._ignore_focus_loss
-    dashboard._start_window_move(dashboard.geometry().bottomRight())
-    QTest.qWait(400)  # longer than the previous move's focus guard
-    assert dashboard._ignore_focus_loss
-    dashboard._end_manual_move()
 
 
 def test_option_off_means_no_move_zone(dashboard):

@@ -1,27 +1,43 @@
-"""Shared fixtures.
-
-Every test runs with the config directory redirected to a temp folder and the
-OS keyring switched off, so nothing ever reads or writes the real config.json,
-the real encrypted token file or the user's keyring.
-"""
-
 import os
+import socket
+import sys
+from pathlib import Path
 
-import pytest
-
-# Qt widgets need a display; tests never show one.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import pytest  # noqa: E402
+
+LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 @pytest.fixture(autouse=True)
-def isolated_config(tmp_path, monkeypatch):
-    from core import config_manager, token_storage
+def isolated_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData"))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
+    return home
 
-    def fake_config_path(filename: str = "config.json"):
-        return tmp_path / filename
 
-    monkeypatch.setattr(config_manager, "get_config_path", fake_config_path)
-    monkeypatch.setattr(token_storage, "get_config_path", fake_config_path)
-    monkeypatch.setattr(token_storage, "_keyring_probed", True)
-    monkeypatch.setattr(token_storage, "_keyring_available", False)
-    return tmp_path
+@pytest.fixture(autouse=True)
+def block_external_network(monkeypatch):
+    real_connect = socket.socket.connect
+
+    def guarded(self, address):
+        host = address[0] if isinstance(address, tuple) else address
+        if isinstance(host, str) and host in LOCAL_HOSTS:
+            return real_connect(self, address)
+        if self.family == getattr(socket, "AF_UNIX", None):
+            return real_connect(self, address)
+        raise RuntimeError(f"external network access blocked in tests: {address!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", guarded)
