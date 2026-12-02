@@ -47,8 +47,9 @@
 
 ### Window position (fork)
 
-- Move the dashboard anywhere, on any screen: drag it by its right edge or by the top/bottom edge you don't resize from. It reopens where you left it, including after a restart. If that screen is unplugged it goes back next to the tray until the screen returns.
-- Tray menu → "Reset window position" puts it back next to the tray.
+- New option, off by default: *Settings > Appearance > Movable window*. With it on, move the dashboard anywhere, on any screen: drag it by its right edge or by the top/bottom edge you don't resize from. It reopens where you left it, including after a restart. If that screen is unplugged it goes back next to the tray until the screen returns.
+- While it is on, tray menu → "Reset window position" puts it back next to the tray. Turning the option off does the same.
+- With Glass UI on GNOME, the dashboard stays next to the tray: it can't be moved there.
 
 ### Notifications
 

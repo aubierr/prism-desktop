@@ -41,7 +41,7 @@ class TrayManager:
         self._menu: Optional[QMenu] = None
         self._reset_pos_action = None
         self._menu_separator = None
-        self._reset_pos_visible = True
+        self._reset_pos_visible = False
 
         # Qt signals (same interface as before — callers connect to these)
         self.signals = TraySignals()
@@ -136,7 +136,7 @@ class TrayManager:
         show_action = self._menu.addAction(t("tray.show_dashboard"))
         show_action.triggered.connect(lambda _checked=False: self.signals.left_clicked.emit())
         # "Reset window position" is only in the menu while the window can be
-        # moved (see set_reset_position_visible).
+        # moved (see set_reset_position_visible), so the default menu is unchanged.
         self._reset_pos_action = QAction(t("tray.reset_position"), self._menu)
         self._reset_pos_action.triggered.connect(lambda _checked=False: self.signals.reset_position_clicked.emit())
         self._menu_separator = self._menu.addSeparator()

@@ -1,5 +1,5 @@
 """
-Drag-to-move for the frameless dashboard (fork feature).
+Drag-to-move for the frameless dashboard.
 
 Grab the window by the edges the user can't resize from: the right edge, and
 the top or bottom edge opposite the resize one.
@@ -8,9 +8,10 @@ The move itself is handed to the OS (QWindow.startSystemMove) so it follows
 the cursor across monitors with different scaling. When it ends, the window's
 top-right corner is saved and reused on every show and on the next start.
 Tray menu → "Reset window position" goes back to the tray-anchored behaviour.
+It is an option, off by default: Settings > Appearance > "Movable window".
 
-Lives in its own mixin so ui/dashboard.py only needs a few hooks and keeps
-merging cleanly with the upstream project.
+Lives in its own mixin so ui/dashboard.py only needs a few hooks. The pure
+geometry (where the window goes, on which screen) is in ui/window_placement.py.
 """
 
 import logging
@@ -53,9 +54,9 @@ class WindowMoveMixin:
     # ── State ────────────────────────────────────────────────────────────
 
     def window_move_available(self) -> bool:
-        """False on the native Wayland Glass UI stage, which places the
-        dashboard itself inside a full-screen surface."""
-        return getattr(self, '_wayland_stage', None) is None
+        """True when the option is on in Settings, except on the native Wayland
+        Glass UI stage, which places the dashboard itself inside a full-screen surface."""
+        return window_placement.is_enabled(self.config) and getattr(self, '_wayland_stage', None) is None
 
     def _is_free_positioned(self) -> bool:
         """True once the user has dragged the window away from the tray."""

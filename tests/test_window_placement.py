@@ -1,3 +1,5 @@
+"""Pure geometry of the movable window: saved corner, screen choice, clamping."""
+
 from PyQt6.QtCore import QPoint, QRect
 
 from ui import window_placement as wp
@@ -61,3 +63,9 @@ def test_unplugged_monitor_falls_back_to_tray():
 def test_window_bigger_than_screen_pins_top_left():
     small = QRect(0, 0, 400, 200)
     assert wp.place(QPoint(450, 0), 500, 300, [small]) == QPoint(0, 0)
+
+
+def test_option_is_off_by_default():
+    assert wp.is_enabled({}) is False
+    assert wp.is_enabled({"appearance": {}}) is False
+    assert wp.is_enabled({"appearance": {wp.ENABLED_KEY: True}}) is True

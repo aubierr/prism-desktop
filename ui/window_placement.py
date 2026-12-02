@@ -1,5 +1,5 @@
 """
-Free window placement for the dashboard (fork feature).
+Free window placement for the dashboard.
 
 By default the dashboard is pinned next to the system tray. Once the user drags
 it somewhere else, its position is stored in config['appearance']['window_position']
@@ -18,6 +18,12 @@ from typing import Iterable, Optional
 from PyQt6.QtCore import QPoint, QRect
 
 CONFIG_KEY = "window_position"
+ENABLED_KEY = "movable_window"  # Settings > Appearance, off by default
+
+
+def is_enabled(config: dict) -> bool:
+    """Whether the user turned on moving the window."""
+    return bool(config.get("appearance", {}).get(ENABLED_KEY, False))
 
 
 def saved_anchor(config: dict) -> Optional[QPoint]:

@@ -974,6 +974,8 @@ class PrismDesktopApp(QObject):
         self.dashboard.set_buttons(self.config.get('buttons', []), appearance)
         # Re-apply camera images after rebuild
         self.dashboard.apply_camera_cache(self._camera_cache)
+        if self.tray_manager:
+            self.tray_manager.set_reset_position_visible(self.dashboard.window_move_available())
         if self.dashboard.isVisible():
             self.dashboard.refresh_tray_anchor(move_now=True, tray_geometry=self._tray_geometry())
 

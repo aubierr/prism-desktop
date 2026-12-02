@@ -17,7 +17,7 @@ def app():
 def dashboard(app):
     from ui.dashboard import Dashboard
 
-    dash = Dashboard({"appearance": {"tray_position": "bottom"}})
+    dash = Dashboard({"appearance": {"tray_position": "bottom", window_placement.ENABLED_KEY: True}})
     dash.show()
     QTest.qWait(700)
     dash.refresh_tray_anchor(move_now=True)
@@ -98,3 +98,9 @@ def test_a_new_drag_keeps_ignoring_focus_loss(dashboard, monkeypatch):
     QTest.qWait(400)  # longer than the previous move's focus guard
     assert dashboard._ignore_focus_loss
     dashboard._end_manual_move()
+
+
+def test_option_off_means_no_move_zone(dashboard):
+    dashboard.config["appearance"][window_placement.ENABLED_KEY] = False
+    assert not dashboard.window_move_available()
+    assert not dashboard._in_move_zone(dashboard.width() - 1, dashboard.height() - 1)
