@@ -1,13 +1,10 @@
 name: Tests (macOS)
 
-# Kept apart from tests.yml: GitHub's macOS runners are often out of capacity,
-# and a job that is never picked up fails its whole run. Here that only marks
-# this workflow, not the Linux/Windows test run.
+# Kept apart from tests.yml and run by hand only: since late November 2026
+# GitHub never picks up the fork's macOS jobs, and each one failed every push
+# after 15 minutes in the queue.
 
 on:
-  push:
-    branches: ['**']
-  pull_request:
   workflow_dispatch:
 
 permissions:
