@@ -537,6 +537,7 @@ class PrismDesktopApp(QObject):
         )
         self.tray_manager.start()
         self.tray_manager.signals.reset_position_clicked.connect(self.dashboard.reset_window_position)
+        self.tray_manager.set_reset_position_visible(self.dashboard.window_move_available())
 
         self.theme_manager.theme_changed.connect(self.tray_manager.set_theme)
 
