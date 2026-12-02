@@ -23,8 +23,10 @@ def test_form_links_the_device_when_the_schema_has_the_field():
     assert _form(SWITCH_SCHEMA, "dev123")["device_id"] == "dev123"
 
 
-def test_form_sends_the_device_when_the_schema_is_unknown():
-    assert _form(None, "dev123")["device_id"] == "dev123"
+def test_form_leaves_the_device_out_when_the_schema_is_unknown():
+    # An empty or missing schema may come from an older HA that rejects device_id.
+    assert "device_id" not in _form(None, "dev123")
+    assert "device_id" not in _form([], "dev123")
 
 
 def test_form_leaves_the_device_out_when_the_schema_has_no_field():
