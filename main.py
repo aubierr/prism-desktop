@@ -226,7 +226,7 @@ class PrismDesktopApp(QObject):
         # Lock to prevent TOCTOU race on pin_window toggle
         self._pin_lock = asyncio.Lock()
 
-        # Fork: one Home Assistant power-button sync at a time, so none is created twice
+        # One Home Assistant power-button sync at a time, so none is created twice
         self._power_buttons_lock = asyncio.Lock()
 
         # Cache for entity list (for editor)
@@ -994,7 +994,7 @@ class PrismDesktopApp(QObject):
             # Clear mobile_app registration and HA-specific switch entry so we re-register with the new HA instance
             self.config.setdefault("mobile_app", {}).pop("webhook_id", None)
             self.config.setdefault("power_control", {}).pop("switch_entry_id", None)
-            # Fork: the buttons belong to the old instance
+            # The power buttons belong to the old instance
             self.config["power_control"].pop("button_entry_ids", None)
             self.config["power_control"].pop("button_actions", None)
         self._stop_location_loop()
@@ -1524,8 +1524,6 @@ class PrismDesktopApp(QObject):
             # Creating the switch turns send_logged_in on; report the state now
             # so the switch doesn't read off until the next reconnect.
             await self._push_sensor_state(True)
-            # Fork: the switch button also repairs the command buttons.
-            await self._sync_power_buttons(refresh=True)
 
         if self.dashboard:
             if getattr(self.dashboard, 'settings_widget', None):
@@ -1533,6 +1531,11 @@ class PrismDesktopApp(QObject):
             from ui.notifications import notify_power_switch_result
 
             notify_power_switch_result(self.dashboard, result)
+
+        if result.ok:
+            # The switch button also repairs the command buttons; after the
+            # result is shown, so the switch button doesn't wait for them.
+            await self._sync_power_buttons(refresh=True)
 
     @pyqtSlot()
     def on_ws_connected(self):
@@ -1607,7 +1610,7 @@ class PrismDesktopApp(QObject):
             await register_sensors(ha_url, webhook_id)
             if self.config.get('mobile_app', {}).get('send_logged_in', True):
                 await update_sensor_states(ha_url, webhook_id, {"logged_in": "logged-in"})
-            # Fork: a new registration means a new device and notify service for the buttons.
+            # A new registration means a new device and notify service for the buttons.
             await self._sync_power_buttons(refresh=webhook_id != old_webhook_id)
 
         # Start location loop if enabled
@@ -1618,7 +1621,7 @@ class PrismDesktopApp(QObject):
         self._start_metrics_loop()
 
     async def _sync_power_buttons(self, refresh: bool = False):
-        """Fork: give each enabled remote command its button in Home Assistant (services/power_buttons.py)."""
+        """Give each enabled remote command its button in Home Assistant (services/power_buttons.py)."""
         async with self._power_buttons_lock:
             if not refresh and not power_buttons_need_sync(self.config):
                 return

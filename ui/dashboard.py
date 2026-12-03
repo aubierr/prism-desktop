@@ -220,6 +220,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._resize_start_cols = cols
 
         self._ignore_focus_loss = False  # Guard for resize release outside window
+        self._tile_dragging = False  # Native Wayland deactivates the window during a drag
         self._init_window_move()
 
         # Drag & Drop
@@ -800,6 +801,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         button.volume_scroll.connect(self.volume_scroll_requested.emit)
         button.media_command_requested.connect(self.media_command_requested.emit)
         button.resize_requested.connect(self.handle_button_resize)
+        button.drag_active_changed.connect(self._set_tile_dragging)
         button.move_to_page_requested.connect(self._forward_move_to_page)
         return button
 
@@ -954,6 +956,10 @@ class Dashboard(WindowMoveMixin, QWidget):
         if self._wayland_stage is None:
             flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint
             self.setWindowFlags(flags)
+        # Never visible on a frameless window, but without a title Qt leaves the
+        # X11 WM_NAME property empty, and tools that read it (the AppImage
+        # catalog's test among them) don't see the window.
+        self.setWindowTitle("Prism Desktop")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
@@ -2026,7 +2032,7 @@ class Dashboard(WindowMoveMixin, QWidget):
 
     def _check_hide(self):
         # If we are not the active window, close.
-        if self._ignore_focus_loss:
+        if self._ignore_focus_loss or self._tile_dragging:
             return
 
         if self.config.get('appearance', {}).get('pin_window', False):
@@ -2034,6 +2040,13 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         if not self.isActiveWindow():
             self.close_animated()
+
+    def _set_tile_dragging(self, active: bool):
+        """A Wayland drag takes focus from the window; take it back once the tile lands."""
+        self._tile_dragging = active
+        if not active and self.isVisible():
+            self._raise_stage()
+            self.activateWindow()
 
     def get_anim_progress(self):
         return self._anim_progress

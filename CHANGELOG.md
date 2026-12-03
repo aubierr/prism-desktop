@@ -1,12 +1,26 @@
 # Changelog
 
-## Unreleased
+## 1.9.1
 
 ### Movable window
 
 - New option, off by default: *Settings > Appearance > Movable window*. With it on, move the dashboard anywhere, on any screen: drag it by its right edge, or by the top or bottom edge you don't resize it from. It reopens where you left it, including after a restart. If that screen is unplugged, it goes back next to the tray until the screen returns.
 - While it is on, the tray menu has a **Reset window position** item that puts the dashboard back next to the tray. Turning the option off does the same.
+- Together with *Always on top* or a *Pin Window* tile, the dashboard works as a desktop widget that stays where you put it.
 - With Glass UI on GNOME, the dashboard stays next to the tray: it can't be moved there.
+- Thanks to @aubierr for this feature.
+
+### Power control on the PC's device page
+
+- Every remote command turned on under Settings > Power Control (shut down, restart, sleep, hibernate, lock) now gets a button on the PC's device page in Home Assistant, next to the power switch. Pressing it sends the command to the PC.
+- Turning a command off only disables its button, so its history and the automations that use it are kept; turning it on again enables it. Prism never deletes a button.
+- The PC power switch now shows on the PC's device page too, under *Controls*, instead of only among the helpers. If you created the switch with an earlier version, click the button under Settings > Power Control again to link it.
+- Thanks to @aubierr for the buttons and the link.
+
+### Fixes
+
+- With Glass UI on GNOME, dragging a tile to a new place no longer closes the dashboard.
+- On Linux, the dashboard window now has a title, so X11 tools that look windows up by name can find it. Without it, the AppImage catalog's test reported that Prism opened no window.
 
 ## 1.9
 
@@ -53,12 +67,6 @@
 - On Linux, if the system refuses the first command for an action, Prism tries the next one. For example, it locks with `xdg-screensaver` when `loginctl` can't lock the session.
 - The Power Control settings are translated into every language Prism supports.
 
-### Window position (fork)
-
-- New option, off by default: *Settings > Appearance > Movable window*. With it on, move the dashboard anywhere, on any screen: drag it by its right edge or by the top/bottom edge you don't resize from. It reopens where you left it, including after a restart. If that screen is unplugged it goes back next to the tray until the screen returns.
-- While it is on, tray menu → "Reset window position" puts it back next to the tray. Turning the option off does the same.
-- With Glass UI on GNOME, the dashboard stays next to the tray: it can't be moved there.
-
 ### Notifications
 
 - The first-run walkthrough now appears in the notification drawer inside the dashboard, like every other message, instead of in a separate floating window. If you close the dashboard part-way through it carries on from the same page, and opening Settings ends it.
@@ -66,13 +74,13 @@
 ### Fixes
 
 - Changing the Home Assistant URL, for example from an IP address to a hostname, no longer registers this PC with Home Assistant a second time. The duplicate device could take over notifications and commands meant for this PC. Prism now keeps its registration whenever the token stays the same, because a token only works on the Home Assistant that issued it.
-- Error handling now catches only the errors it expects, so a real bug is no longer silently ignored. Unexpected errors in the Home Assistant connection, the updater and the connection test now leave a traceback in `prism.log`. Thanks to [@aubierr](https://github.com/aubierr), who made this change first in their fork, `aubierr/prism-desktop`.
-- The shortcut and icon code now logs to `prism.log` instead of printing to a console that packaged builds don't have. Thanks to [@aubierr](https://github.com/aubierr), who made this change first in their fork, `aubierr/prism-desktop`.
+- Error handling now catches only the errors it expects, so a real bug is no longer silently ignored. Unexpected errors in the Home Assistant connection, the updater and the connection test now leave a traceback in `prism.log`. Thanks to @aubierr, who made this change first in their fork, `aubierr/prism-desktop`.
+- The shortcut and icon code now logs to `prism.log` instead of printing to a console that packaged builds don't have. Thanks to @aubierr, who made this change first in their fork, `aubierr/prism-desktop`.
 
 ### Security
 
-- The auto-updater now requires the release's `SHA256SUMS` file. A release without it is refused, instead of being installed unchecked. Thanks to [@aubierr](https://github.com/aubierr), who made this change first in their fork, `aubierr/prism-desktop`.
-- On Windows, when the Credential Manager can't be used, the token file is now encrypted with your Windows account (DPAPI) instead of a key derived from the machine ID. An existing token file is converted the next time Prism reads it. Thanks to [@aubierr](https://github.com/aubierr), who made this change first in their fork, `aubierr/prism-desktop`.
+- The auto-updater now requires the release's `SHA256SUMS` file. A release without it is refused, instead of being installed unchecked. Thanks to @aubierr, who made this change first in their fork, `aubierr/prism-desktop`.
+- On Windows, when the Credential Manager can't be used, the token file is now encrypted with your Windows account (DPAPI) instead of a key derived from the machine ID. An existing token file is converted the next time Prism reads it. Thanks to @aubierr, who made this change first in their fork, `aubierr/prism-desktop`.
 
 ## 1.8.2
 
@@ -89,8 +97,8 @@
 
 ### Fixes
 
-- On macOS, the camera picture-in-picture window no longer changes shape when you double-click or drag near its edge. That cropped or stretched the picture.
-- On macOS, the close button, camera name and resize handle of the picture-in-picture window now show while another app is in front.
+- On macOS, the camera picture-in-picture window no longer changes shape when you double-click or drag near its edge. That cropped or stretched the picture. Thanks @HomeRiz (#91).
+- On macOS, the close button, camera name and resize handle of the picture-in-picture window now show while another app is in front. Thanks @HomeRiz (#91).
 - Removing a camera tile, or pointing it at another camera, now closes its picture-in-picture window. It kept playing before.
 
 ### Security
@@ -128,6 +136,7 @@
 ### Fixes
 
 - `--toggle` and `--assist` now reach the running app on Windows, where they previously found no instance.
+- Windows notifications now show Prism under its own name and icon in the Windows notification settings. The app id was never registered before. Thanks @HomeRiz (#71).
 - On large media tiles with album art, the label's frosted background now shows the part of the art that is behind it.
 - An empty or relative `XDG_CONFIG_HOME` (or an empty `APPDATA` on Windows) no longer puts the config in the folder Prism was started from.
 - Media tiles keep the same generated background for a track after a restart.
