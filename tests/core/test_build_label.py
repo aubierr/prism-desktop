@@ -1,5 +1,7 @@
 import re
 
+import pytest
+
 from core import build_info
 from services.update_checker import UpdateCheckerThread
 
@@ -28,3 +30,11 @@ def test_label_does_not_change_update_comparison():
     label = checker._parse_version(checker._extract_version(build_info.VERSION_LABEL))
     plain = checker._parse_version(build_info.APP_VERSION)
     assert label == plain
+
+
+@pytest.mark.parametrize("path", ["ui/settings_widget.py", "ui/classic/settings_widget.py"])
+def test_settings_show_the_label_in_both_designs(path):
+    # Classic is a copy: a merge that changes only one of them gives no conflict.
+    source = (build_info.REPO_ROOT / path).read_text(encoding="utf-8")
+    assert "VERSION_LABEL" in source
+    assert "APP_VERSION" not in source

@@ -41,6 +41,29 @@ _DOMAIN_ACTIONS = {
     'lawn_mower': {'type': 'lawn_mower'},
 }
 
+# Entity domains offered for each tile type (types not listed accept any entity)
+ENTITY_DOMAINS = {
+    'alarm_control_panel': {'alarm_control_panel'},
+    'automation': {'automation'},
+    'switch': {'light', 'switch', 'input_boolean', 'button', 'input_button'},
+    'widget': {'sensor', 'binary_sensor', 'number'},
+    'input_number': {'input_number', 'number'},  # after 'widget': a number is a tile that can set it
+    'climate': {'climate'},
+    'curtain': {'cover'},
+    'fan': {'fan'},
+    'media_player': {'media_player'},
+    'script': {'script'},
+    'scene': {'scene'},
+    'camera': {'camera', 'image'},
+    'weather': {'weather'},
+    'lock': {'lock'},
+    'lawn_mower': {'lawn_mower'},
+    'vacuum': {'vacuum'},
+    'sun': {'sun'},
+}
+
+TYPE_BY_DOMAIN = {domain: btn_type for btn_type, domains in ENTITY_DOMAINS.items() for domain in domains}
+
 # Opened in the camera picture-in-picture window instead of a service call.
 CAMERA_DOMAIN = 'camera'
 
@@ -60,7 +83,8 @@ def entity_label(entity: dict) -> str:
     name = (entity.get('attributes') or {}).get('friendly_name')
     if name:
         return str(name)
-    return entity_id.split('.', 1)[-1].replace('_', ' ').title()
+    name = entity_id.split('.', 1)[-1].replace('_', ' ')
+    return name[:1].upper() + name[1:]
 
 
 def click_config(entity: dict) -> dict | None:
@@ -91,13 +115,13 @@ def _match_rank(query: str, name: str, entity_id: str) -> int | None:
     return 3
 
 
-def search_entities(entities: list[dict], query: str, limit: int = MAX_RESULTS) -> list[dict]:
-    """Actionable entities matching every word of the query, best matches first."""
+def search_entities(entities: list[dict], query: str, accepts=is_actionable, limit: int = MAX_RESULTS) -> list[dict]:
+    """Entities whose id is accepted and that match every word of the query, best matches first."""
     query = ' '.join(query.lower().split())
     ranked = []
     for entity in entities:
         entity_id = entity.get('entity_id', '')
-        if not is_actionable(entity_id):
+        if not accepts(entity_id):
             continue
         name = entity_label(entity).lower()
         rank = _match_rank(query, name, entity_id.lower()) if query else 0
@@ -117,8 +141,8 @@ _DOMAIN_ICONS = {
     'siren': 'bullhorn',
     'remote': 'remote',
     'group': 'google-circles-communities',
-    'climate': 'thermostat',
-    'cover': ('window-shutter-open', 'window-shutter'),
+    'climate': 'thermometer',
+    'cover': ('blinds-open', 'blinds'),
     'lock': ('lock-open-variant', 'lock'),
     'scene': 'palette',
     'script': 'script-text',
@@ -130,6 +154,15 @@ _DOMAIN_ICONS = {
     'vacuum': 'robot-vacuum',
     'lawn_mower': 'robot-mower',
     'camera': 'cctv',
+    # Never triggered, but offered when adding a tile
+    'sensor': 'gauge',
+    'binary_sensor': 'radiobox-marked',
+    'number': 'ray-vertex',
+    'input_number': 'ray-vertex',
+    'weather': 'weather-partly-cloudy',
+    'sun': 'white-balance-sunny',
+    'alarm_control_panel': 'shield-home',
+    'image': 'image',
 }
 # States that pick the "active" icon of a pair (an unlocked lock counts as active).
 _ACTIVE_STATES = frozenset({'on', 'open', 'opening', 'unlocked', 'unlocking'})

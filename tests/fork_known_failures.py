@@ -7,6 +7,7 @@ an upstream fix turns them into XPASS. Loaded with ``-p fork_known_failures``
 from tests/.
 """
 
+import os
 import sys
 
 import pytest
@@ -35,12 +36,26 @@ WINDOWS_KNOWN_FAILURES = (
     "ui/test_notification_pill.py::test_short_message_hugs_its_text_long_one_wraps",
     "ui/test_styles.py::test_font_sizes_can_be_embedded_in_stylesheet",
     "ui/test_theme_manager.py::test_windows_registry_failure_defaults_dark",
+    # A pixel too small with Qt's offscreen fonts; they pass on the real Windows platform.
+    "ui/test_dashboard_button.py::test_icons_look_the_same_size_on_every_tile[span0]",
+    "ui/test_dashboard_button.py::test_icons_look_the_same_size_on_every_tile[span1]",
+    "ui/test_dashboard_button.py::test_icons_look_the_same_size_on_every_tile[span2]",
+    "ui/test_dashboard_button.py::test_icons_look_the_same_size_on_every_tile[span3]",
 )
 # Fakes sys.platform == "win32" on Linux, then build_info reads
 # subprocess.CREATE_NO_WINDOW, which only exists on Windows.
 LINUX_KNOWN_FAILURES = ("ui/test_dashboard.py::test_glass_without_native_blur[win32]",)
 # Pixel baselines depend on the fonts of the machine that wrote them.
-KNOWN_FAILING_FILES = ("ui/test_render_snapshots.py",)
+KNOWN_FAILING_FILES = ("ui/test_render_snapshots.py", "classic/test_render_snapshots.py")
+
+if sys.platform == "win32":
+    # Qt's offscreen platform finds no fonts on Windows by itself, and tests
+    # that measure text then fail.
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts"))
+
+# ui/test_classic.py runs tests/classic in a pytest of its own, from the
+# repository root: load this plugin there too.
+os.environ["PYTEST_ADDOPTS"] = os.environ.get("PYTEST_ADDOPTS", "") + " -p tests.fork_known_failures"
 
 
 def pytest_collection_modifyitems(config, items):

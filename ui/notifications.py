@@ -34,6 +34,28 @@ def notify_entity_unavailable(dashboard, label: str):
     )
 
 
+def notify_action_failed(dashboard, label: str):
+    """Shown when Home Assistant didn't carry out what a tile or a card asked for."""
+    dashboard.show_toast(
+        t("notifications.action_failed", label=label),
+        kind="warning",
+        key=f"action_failed:{label}",
+        urgent=True,
+        system_when_hidden=True,
+    )
+
+
+def notify_hold_to_unlock(dashboard, label: str):
+    """Shown when a shortcut or quick search would have unlocked a lock."""
+    dashboard.show_toast(
+        t("notifications.hold_to_unlock", label=label),
+        kind="warning",
+        key=f"hold_to_unlock:{label}",
+        urgent=True,
+        system_when_hidden=True,
+    )
+
+
 # ── Glass UI ─────────────────────────────────────────────────────────────────
 
 
@@ -64,6 +86,41 @@ def notify_glass_ui_restart(dashboard, enabling: bool = True):
     )
 
 
+def notify_design_restart(dashboard):
+    """Shown when the design chosen in Settings isn't the one that is running."""
+    from services.auto_updater import relaunch_app
+
+    dashboard.show_toast(
+        t("notifications.design_restart"),
+        duration_ms=10000,
+        icon="restart",
+        key="design",
+        action_text=t("notifications.restart_now"),
+        on_action=relaunch_app,
+    )
+
+
+def notify_new_design(dashboard, on_confirm, on_reject):
+    """Offered in Classic to those who had Prism before the new design. It waits for an answer."""
+    title, try_it = t("notifications.new_design"), t("notification_banner.try_it")
+    dashboard.notify(
+        Notice(
+            title,
+            duration_ms=0,
+            key="design",
+            guide=Guide(
+                pages=[(title, t("notifications.new_design_body"))],
+                skip_text=t("notification_banner.not_now"),
+                next_text=try_it,
+                done_text=try_it,
+            ),
+            showcase=True,
+            on_confirm=on_confirm,
+            on_reject=on_reject,
+        )
+    )
+
+
 # ── Button / grid ─────────────────────────────────────────────────────────────
 
 
@@ -91,15 +148,25 @@ def notify_move_as_1x1(dashboard, orig_w: int, orig_h: int, page_num: int, on_co
 def notify_delete_shortcut(dashboard, name: str, on_confirm):
     """Ask before clearing a button's custom shortcut."""
     msg = t("notifications.delete_shortcut", name=name) if name else t("notifications.delete_shortcut_unnamed")
+    _ask_to_remove(dashboard, msg, on_confirm, key="delete_shortcut")
+
+
+def notify_remove_tile(dashboard, name: str, on_confirm):
+    """Ask before taking a tile off the dashboard."""
+    msg = t("notifications.remove_tile", name=name) if name else t("notifications.remove_tile_unnamed")
+    _ask_to_remove(dashboard, msg, on_confirm, key="remove_tile")
+
+
+def _ask_to_remove(dashboard, message: str, on_confirm, key: str):
     dashboard.show_confirm(
-        msg,
+        message,
         on_confirm=on_confirm,
         confirm_text=t("notification_banner.remove"),
         cancel_text=t("notification_banner.cancel"),
         destructive=True,
         kind="warning",
         icon="trash-can-outline",
-        key="delete_shortcut",
+        key=key,
         urgent=True,
     )
 
@@ -204,7 +271,7 @@ def notify_language_restart(dashboard):
 # ── First run ────────────────────────────────────────────────────────────────
 
 _WELCOME_KEY = "welcome"
-_WELCOME_STEPS = 5
+_WELCOME_STEPS = (1, 2, 3, 5)  # 4 was about pasting a token; a translation may still have it
 
 
 def notify_welcome(dashboard, on_done):
@@ -213,7 +280,7 @@ def notify_welcome(dashboard, on_done):
     `on_done` runs once however it ends: Done, Skip, or dismiss_welcome().
     """
     guide = Guide(
-        pages=[(t(f"welcome.step_{i}.title"), t(f"welcome.step_{i}.body")) for i in range(1, _WELCOME_STEPS + 1)],
+        pages=[(t(f"welcome.step_{i}.title"), t(f"welcome.step_{i}.body")) for i in _WELCOME_STEPS],
         skip_text=t("welcome.btn_skip"),
         next_text=t("welcome.btn_next"),
         done_text=t("welcome.btn_done"),

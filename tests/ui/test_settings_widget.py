@@ -1,5 +1,6 @@
 import copy
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,6 +113,14 @@ def test_empty_config_uses_defaults(make):
     assert w.url_input.text() == '' and w.theme_combo.currentIndex() == 0
     assert w.border_effect_combo.currentText() == 'Rainbow'
     assert w.send_logged_in_check.isChecked() and not w.pin_check.isChecked()
+
+
+def test_a_newer_border_effect_is_saved_and_shown_again(make):
+    w = make()
+    w.border_effect_combo.setCurrentText('Silver Thread')
+    w.save_settings()
+    assert w.config['appearance']['border_effect'] == 'Aurora Borealis'  # for Classic
+    assert make(w.config).border_effect_combo.currentText() == 'Silver Thread'
 
 
 def test_unknown_values_fall_back(make):
@@ -227,7 +236,7 @@ def test_connection_status_labels(make):
     w._set_conn_status('error', 'bad token')
     assert 'bad token' in w._conn_status_label.text()
     w._set_conn_status('error')
-    assert 'failed' in w._conn_status_label.text()
+    assert 'connect' in w._conn_status_label.text()
     w._set_conn_status('checking')
     assert 'Checking' in w._conn_status_label.text()
     w._set_conn_status('idle')
@@ -629,3 +638,13 @@ def test_unsupported_hibernate_row_is_hidden(make, monkeypatch):
     w = make({})
     assert w.power_hibernate_check.isHidden()
     assert not w.power_lock_check.isHidden()
+
+
+def test_recorded_shortcut_is_saved_at_once(make, qtbot):
+    saves = []
+    w = make()
+    w.dashboard = SimpleNamespace(save_config_requested=SimpleNamespace(emit=lambda: saves.append(dict(w.config))))
+    w._store_shortcut('assist_shortcut', {'value': '<alt>+a'})
+    assert saves[0]['assist_shortcut'] == {'value': '<alt>+a'}
+    w.load_config()  # what leaving Settings does
+    assert w.config['assist_shortcut'] == {'value': '<alt>+a'}

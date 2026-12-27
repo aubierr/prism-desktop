@@ -17,10 +17,14 @@ from PyQt6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QScrollArea,
     QSizePolicy,
+    QComboBox,
+    QAbstractSpinBox,
 )
 from PyQt6.QtCore import (
     Qt,
+    QEvent,
     QPoint,
+    QPointF,
     pyqtSignal,
     QPropertyAnimation,
     QEasingCurve,
@@ -35,7 +39,10 @@ from PyQt6.QtCore import (
     QSize,
 )
 from PyQt6.QtGui import QColor, QPixmap, QPainter, QIcon, QPainterPath, QDesktopServices
+from ui import motion
 from ui.icons import get_icon, get_mdi_font
+from ui.styles import Dimensions, button_stylesheet, menu_stylesheet
+from ui.theme_manager import ThemeManager
 
 # Cross-platform system font
 from core.utils import SYSTEM_FONT
@@ -53,10 +60,6 @@ from ui.constants import (
     GRID_MARGIN_BOTTOM,
     FOOTER_HEIGHT,
     FOOTER_MARGIN_BOTTOM,
-    ANIM_DURATION_ENTRANCE,
-    ANIM_DURATION_HEIGHT,
-    ANIM_DURATION_WIDTH,
-    ANIM_DURATION_BORDER,
     ROOT_MARGIN,
     RESIZE_MARGIN,
     calculate_width,
@@ -67,6 +70,8 @@ from ui.constants import (
 from ui.widgets.notification_pill import Notice
 from ui.managers.notice_center import NoticeCenter
 from ui.widgets.assist_overlay import AssistOverlay
+from ui.widgets.connect_screen import ConnectScreen
+from core.ha_signin import DEFAULT_ADDRESS
 from ui.widgets.quick_search import QuickSearchBar
 from core.quick_search import DEFAULT_QUICK_SEARCH_SHORTCUT
 from ui.managers.overlay_manager import OverlayManager
@@ -76,22 +81,64 @@ from ui.grid_layout_engine import plan_move
 from ui.settings_widget import SettingsWidget
 from ui.button_edit_widget import ButtonEditWidget
 from ui.visuals.dashboard_effects import (
-    draw_aurora_border,
-    draw_rainbow_border,
-    draw_prism_shard_border,
-    draw_liquid_mercury_border,
     capture_glass_background,
+    chosen_border,
+    draw_border,
 )
 from ui.utils.key_events import event_matches_shortcut
 from ui.utils.kwin_blur import attach_kwin_blur
-from ui.utils.wayland_blur import attach_wayland_blur, is_compositor_blur_active, is_native_wayland_blur_active
+from ui.utils.wayland_blur import (
+    attach_wayland_blur,
+    is_compositor_blur_active,
+    is_gnome_wayland_session,
+    is_native_wayland_blur_active,
+)
 from ui.utils.wayland_stage import WaylandStageWindow
-
-FOOTER_BUTTON_STYLE = 'background: rgba(255,255,255,0.1); border: none; border-radius: 4px; color: #888;'
 
 logger = logging.getLogger(__name__)
 
 QWIDGETSIZE_MAX = 16777215
+
+
+class FormScrollArea(QScrollArea):
+    """Holds Settings or the tile editor; scrolls only when that is taller than the screen allows."""
+
+    def __init__(self, form: QWidget):
+        super().__init__()
+        self.setWidget(form)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # see _lock_view_sizes
+        # The bar draws itself: grey, so it shows on the light and the dark theme, and clear of the round corners.
+        self.setStyleSheet(
+            "* { background: transparent; }"
+            f"QScrollBar:vertical {{ background: transparent; width: 6px; margin: {Dimensions.RADIUS_XLARGE} 0px; }}"
+            "QScrollBar::handle:vertical { background: rgba(128, 128, 128, 0.6); border-radius: 3px; min-height: 32px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
+
+    def can_scroll(self) -> bool:
+        return self.verticalScrollBar().maximum() > 0
+
+
+def open_in_browser(url: str):
+    try:
+        if sys.platform == 'linux':
+            # QDesktopServices.openUrl() can segfault on some KDE/D-Bus
+            # configurations — use xdg-open in a detached subprocess instead.
+            import subprocess
+
+            subprocess.Popen(
+                ['xdg-open', url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            QDesktopServices.openUrl(QUrl(url))
+    except Exception:
+        QDesktopServices.openUrl(QUrl(url))
 
 
 class FrozenScrollArea(QScrollArea):
@@ -119,7 +166,7 @@ class Dashboard(WindowMoveMixin, QWidget):
     settings_clicked = pyqtSignal()
     volume_scroll_requested = pyqtSignal(str, float)  # entity_id, new_volume (for scroll wheel)
     media_command_requested = pyqtSignal(int, str)  # slot, command
-    weather_forecast_requested = pyqtSignal(int, QRect, dict)  # slot, geometry, config
+    weather_forecast_requested = pyqtSignal(str)  # entity_id
     camera_pip_requested = pyqtSignal(str, str)  # camera entity_id, title (from a tile)
     detached_camera_pip_requested = pyqtSignal(str, str)  # camera entity_id, title (no tile owns it)
     quick_search_opened = pyqtSignal()  # main refreshes the entity list
@@ -153,19 +200,21 @@ class Dashboard(WindowMoveMixin, QWidget):
         self.notice_center = NoticeCenter(self)
         self._page_count: int = 1
         self._entity_states: dict = {}  # Map entity_id -> full state dict
+        self._forecasts: dict = {}  # Map weather entity_id -> its daily forecast
+        self._histories: dict = {}  # Map sensor entity_id -> HAClient.get_last_day()
+        self._connection_lost = False
         self._settings_editor_target: tuple | None = None  # (page, row, col) stashed for the editor
 
         # Entrance Animation
         self._anim_progress = 0.0
         self.anim = QPropertyAnimation(self, b"anim_progress")
-        self.anim.setDuration(ANIM_DURATION_ENTRANCE)
-        self.anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.anim.finished.connect(self._on_anim_finished)
 
         # Border Animation (Decoupled from entrance)
         self._border_progress = 0.0
         self.border_anim = QPropertyAnimation(self, b"glow_progress")
-        self.border_anim.setDuration(ANIM_DURATION_BORDER)  # Slower, elegant spin
+        self.border_anim.setDuration(motion.GLOW)
         self.border_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
 
         # Overlay Manager
@@ -186,7 +235,7 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         # Load theme settings
         app_config = self.config.get('appearance', {})
-        self._border_effect = app_config.get('border_effect', 'Rainbow')
+        self._border_effect = chosen_border(app_config)
         self._show_dimming = app_config.get('show_dimming', False)
         self._refresh_indicators_enabled = app_config.get('refresh_indicators', False)
         self._glass_ui = bool(app_config.get('glass_ui', False)) and self._glass_ui_usable()
@@ -230,7 +279,6 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._anim_start_height = 0
         self._anim_target_height = 0
         self._anim_start_time = 0
-        self._anim_duration = 0.25
 
         self._height_anim_anchor_bottom = None  # Anchor Y for height resize
 
@@ -254,8 +302,8 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         # Window Height Animation
         self.height_anim = QPropertyAnimation(self, b"anim_height")
-        self.height_anim.setDuration(ANIM_DURATION_HEIGHT)
-        self.height_anim.setEasingCurve(QEasingCurve.Type.OutBack)  # Slight bounce
+        self.height_anim.setDuration(motion.OPEN)
+        self.height_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         # Serialize: Check for pending width changes after height finishes
         self._pending_resize_cols = None
         self._pending_rows_update = None  # Store pending rows change (for phased animation)
@@ -263,8 +311,8 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         # Window Width Animation
         self.width_anim = QPropertyAnimation(self, b"anim_width")
-        self.width_anim.setDuration(ANIM_DURATION_WIDTH)
-        self.width_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        self.width_anim.setDuration(motion.OPEN)
+        self.width_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.width_anim.finished.connect(self._on_width_anim_finished)
 
         # Assist content-driven resize (separate from height_anim so its
@@ -274,8 +322,8 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._assist_resize_target = None
         self._assist_grid_fade_anim = None
         self.assist_resize_anim = QPropertyAnimation(self, b"anim_height")
-        self.assist_resize_anim.setDuration(ANIM_DURATION_HEIGHT)
-        self.assist_resize_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        self.assist_resize_anim.setDuration(motion.OPEN)
+        self.assist_resize_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.assist_resize_anim.finished.connect(self._on_assist_resize_anim_finished)
 
         self._last_tray_geometry = QRect()
@@ -755,8 +803,6 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._pending_rows_update = None
         # Lock size to new calculated height
         self.setFixedSize(self._fixed_width, self._calculate_target_height())
-        if self._current_view == 'grid':
-            self._fade_in_footer()
 
     def _resize_button_pool(self, target_slots: int) -> list:
         """Grow or shrink self.buttons to target_slots; return the buttons added."""
@@ -790,6 +836,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         button.clear_requested.connect(self.clear_button_requested)
         button.dimmer_requested.connect(self._on_dimmer_requested)
         button.climate_requested.connect(self._on_climate_requested)
+        button.number_requested.connect(self._on_number_requested)
         button.weather_requested.connect(self._on_weather_requested)
         button.camera_requested.connect(self._on_camera_requested)
         button.pip_requested.connect(self.camera_pip_requested)
@@ -797,7 +844,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         button.mower_requested.connect(self._on_mower_requested)
         button.vacuum_requested.connect(self._on_vacuum_requested)
         button.alarm_requested.connect(self._on_alarm_requested)
-        button.volume_requested.connect(self._on_volume_requested)
+        button.volume_requested.connect(self._on_speaker_requested)
         button.volume_scroll.connect(self.volume_scroll_requested.emit)
         button.media_command_requested.connect(self.media_command_requested.emit)
         button.resize_requested.connect(self.handle_button_resize)
@@ -823,8 +870,7 @@ class Dashboard(WindowMoveMixin, QWidget):
                 anim = QPropertyAnimation(eff, b"opacity_prop", btn)
                 anim.setStartValue(0.0)
                 anim.setEndValue(1.0)
-                anim.setDuration(600)
-                anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+                anim.setDuration(motion.OPEN)
                 anim.finished.connect(lambda b=btn: b._morph_eff._refresh_enabled())
                 anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
 
@@ -1024,6 +1070,11 @@ class Dashboard(WindowMoveMixin, QWidget):
         self.grid_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.grid_scroll.setStyleSheet("background: transparent;")
         self.grid_scroll.setWidget(self.grid_widget)
+        self.connect_screen = ConnectScreen()
+        self.connect_screen.hide()
+        cover = QVBoxLayout(self.grid_scroll)  # in place of the grid, and gone with it in Settings
+        cover.setContentsMargins(GRID_MARGIN_LEFT, GRID_MARGIN_TOP, GRID_MARGIN_RIGHT, GRID_MARGIN_BOTTOM)
+        cover.addWidget(self.connect_screen)
 
         self.stack_widget.addWidget(self.grid_scroll)
 
@@ -1053,6 +1104,7 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         # Left Button (Home Assistant)
         self.btn_left = FooterButton(t("dashboard.footer.home_assistant"))
+        self.btn_left.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.btn_left.setFixedHeight(btn_height)
         self.btn_left.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.btn_left.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1062,7 +1114,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         # Official Blue: #41bdf5
         # White Glyph
         ha_icon_char = get_icon("home-assistant")
-        ha_pixmap = QPixmap(32, 32)
+        ha_pixmap = QPixmap(42, 32)  # 10 px of it are the space to the text
         ha_pixmap.fill(Qt.GlobalColor.transparent)
 
         painter = QPainter(ha_pixmap)
@@ -1074,20 +1126,19 @@ class Dashboard(WindowMoveMixin, QWidget):
         painter.drawRoundedRect(0, 0, 32, 32, 6, 6)  # 6px radius for 32px is nice
 
         # 2. White Glyph
-        painter.setFont(get_mdi_font(20))
+        painter.setFont(get_mdi_font(26))
         painter.setPen(QColor("white"))
-        painter.drawText(ha_pixmap.rect(), Qt.AlignmentFlag.AlignCenter, ha_icon_char)
+        painter.drawText(QRect(0, 0, 32, 32), Qt.AlignmentFlag.AlignCenter, ha_icon_char)
         painter.end()
 
         self.btn_left.setIcon(QIcon(ha_pixmap))
-        self.btn_left.setIconSize(QSize(15, 15))  # Slightly smaller than button height (26)
+        self.btn_left.setIconSize(QSize(20, 15))  # Slightly smaller than button height (26)
 
-        self.btn_left.setStyleSheet(FOOTER_BUTTON_STYLE)
         footer_layout.addWidget(self.btn_left, 1)
 
         # Page Indicator (center)
         self.btn_page_indicator = PageIndicatorButton(page_count=self._page_count, current_page=0)
-        self.btn_page_indicator.setStyleSheet("background: rgba(255,255,255,0.1); border: none; border-radius: 4px;")
+        self.btn_page_indicator.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.btn_page_indicator.setVisible(self._page_count > 1)
         self.btn_page_indicator.page_scrolled.connect(self.switch_to_page)
         self.btn_page_indicator.page_jumped.connect(self.jump_to_page)
@@ -1099,19 +1150,18 @@ class Dashboard(WindowMoveMixin, QWidget):
         self.btn_settings.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.clicked.connect(self.show_settings)
-        # Style handled in update_style or inline for now
-        self.btn_settings.setStyleSheet(FOOTER_BUTTON_STYLE)
+        self.btn_settings.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         footer_layout.addWidget(self.btn_settings, 1)
 
         self.btn_assist = FooterButton("")
         self.btn_assist.setFixedSize(btn_height, btn_height)
         self.btn_assist.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_assist.setFont(get_mdi_font(11))
+        self.btn_assist.setFont(get_mdi_font(15))
         self.btn_assist.setText(get_icon("chat"))
         self.btn_assist.setToolTip(t("dashboard.footer.assist"))
         # lambda avoids clicked(bool) landing in open_assist_overlay's instant param
         self.btn_assist.clicked.connect(lambda: self.open_assist_overlay())
-        self.btn_assist.setStyleSheet(FOOTER_BUTTON_STYLE)
+        self.btn_assist.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         footer_layout.addWidget(self.btn_assist, 0)
 
         self.content_layout.addWidget(self.footer_widget)
@@ -1140,29 +1190,13 @@ class Dashboard(WindowMoveMixin, QWidget):
             url = self.ha_url_provider().strip()
         else:
             url = self.config.get('home_assistant', {}).get('url', '').strip()
-        if not url:
-            return
-        try:
-            if sys.platform == 'linux':
-                # QDesktopServices.openUrl() can segfault on some KDE/D-Bus
-                # configurations — use xdg-open in a detached subprocess instead.
-                import subprocess
-
-                subprocess.Popen(
-                    ['xdg-open', url],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            else:
-                QDesktopServices.openUrl(QUrl(url))
-        except Exception:
-            QDesktopServices.openUrl(QUrl(url))
+        if url:
+            open_in_browser(url)
         self.hide()
 
     ASSIST_OVERLAY_MARGIN = 10
     ASSIST_WIDTH_COLS = 4
     ASSIST_MIN_HEIGHT = 220
-    ASSIST_FADE_DURATION = 160
 
     def open_assist_overlay(self, instant=False):
         """Open the Assist chat popup: fade the grid out, snap the window to
@@ -1210,10 +1244,10 @@ class Dashboard(WindowMoveMixin, QWidget):
 
             if self.theme_manager:
                 base_color = QColor(self.theme_manager.get_colors().get('base', '#2d2d2d'))
-                accent_color = QColor(self.theme_manager.get_colors().get('accent', '#7C4DFF'))
+                accent_color = QColor(self.theme_manager.get_colors()['accent'])
             else:
                 base_color = QColor("#2d2d2d")
-                accent_color = QColor("#7C4DFF")
+                accent_color = QColor("#0078d4")
 
             self.assist_overlay.set_border_effect(self._border_effect)
             self.assist_overlay.open_fade_in(
@@ -1281,7 +1315,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         curtain.setGraphicsEffect(effect)
 
         anim = QPropertyAnimation(effect, b"opacity", self)
-        anim.setDuration(self.ASSIST_FADE_DURATION)
+        anim.setDuration(motion.TOUCH)
         # Linear, not OutQuad — OutQuad front-loads the opacity change,
         # which reads as an abrupt snap rather than a smooth dissolve.
         anim.setEasingCurve(QEasingCurve.Type.Linear)
@@ -1411,37 +1445,18 @@ class Dashboard(WindowMoveMixin, QWidget):
         if hasattr(self, 'assist_overlay'):
             self.assist_overlay.set_border_effect(self._border_effect)
 
-        if self.theme_manager:
-            colors = self.theme_manager.get_colors()
-        else:
-            colors = {
-                'window': '#1e1e1e',
-                'border': '#555555',
-            }
+        colors = self.theme_manager.get_colors() if self.theme_manager else ThemeManager.DARK_COLORS
         bg_color, border_color = self._get_container_colors(colors)
+        if self.theme_manager:
+            self.connect_screen.apply_theme(colors)
 
         self.container.setStyleSheet(f"""
             QFrame#dashboardContainer {{
                 background-color: {bg_color};
                 border: 1px solid {border_color};
-                border-radius: 12px;
+                border-radius: {Dimensions.RADIUS_XLARGE};
             }}
-            QMenu {{
-                background-color: {colors.get('alternate_base', '#2b2b2b')};
-                border: 1px solid {colors.get('border', '#3d3d3d')};
-                border-radius: 6px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                background: transparent;
-                padding: 6px 24px 6px 12px;
-                color: {colors.get('text', '#e0e0e0')};
-                border-radius: 4px;
-            }}
-            QMenu::item:selected {{
-                background-color: {colors.get('accent', '#007aff')};
-                color: white;
-            }}
+            {menu_stylesheet(colors)}
         """)
 
         for button in self.buttons:
@@ -1449,53 +1464,39 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         # Style Footer Buttons
         if hasattr(self, 'btn_left'):
-            # Use safe defaults if keys missing
-            bg = colors.get('alternate_base', '#353535')
-            text = colors.get('text', '#aaaaaa')
-            accent = colors.get('accent', '#4285F4')
+            style = button_stylesheet(colors, Dimensions.RADIUS_SMALL)
+            style += 'QPushButton { padding: 0px; }'
+            text_style = style + f'QPushButton {{ font-family: "{SYSTEM_FONT}"; font-size: 12px; }}'
+            icon_style = style + 'QPushButton { font-size: 15px; font-weight: 400; }'
+            for button, button_style in (
+                (self.btn_left, text_style),
+                (self.btn_page_indicator, style),
+                (self.btn_settings, text_style),
+                (self.btn_assist, icon_style),
+            ):
+                button.setStyleSheet(button_style)
+                button.button_style = self._button_style
+                button.update()
 
-            btn_style = f"""
-                QPushButton {{
-                    background-color: {bg};
-                    border: none;
-                    border-radius: 4px;
-                    color: {text};
-                    font-family: "{SYSTEM_FONT}";
-                    font-size: 11px;
-                    font-weight: 600;
-                    text-transform: uppercase;
-                }}
-                QPushButton:hover {{
-                    background-color: {accent};
-                    color: white;
-                }}
-            """
-            self.btn_left.setStyleSheet(btn_style)
-            self.btn_settings.setStyleSheet(btn_style)
-            self.btn_left.button_style = self._button_style
-            self.btn_settings.button_style = self._button_style
-            self.btn_left.update()
-            self.btn_settings.update()
-
-            if hasattr(self, 'btn_page_indicator'):
-                is_light = self.theme_manager and self.theme_manager.get_effective_theme() == 'light'
-                indicator_style = f"""
-                    QPushButton {{
-                        background-color: {bg};
-                        border: none;
-                        border-radius: 4px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: {accent};
-                    }}
-                """
-                self.btn_page_indicator.setStyleSheet(indicator_style)
-                self.btn_page_indicator.button_style = self._button_style
-                self.btn_page_indicator.set_light_mode(is_light)
-                self.btn_page_indicator.update()
+    def _go_back(self):
+        """Escape: one layer back; from the grid itself it closes the window."""
+        if self._assist_active:
+            self.assist_overlay.go_back()
+        elif self.overlay_manager.go_back():
+            pass
+        elif self._current_view == 'settings':
+            self.settings_widget.go_back()
+        elif self._current_view == 'edit_button':
+            self.edit_widget.go_back()
+        else:
+            self.close_animated()
 
     def keyPressEvent(self, event):
         """Handle keyboard shortcuts."""
+
+        # An open card lies on top, so its keys come before the tiles' shortcuts
+        if self.overlay_manager.take_key(event):
+            return
 
         # 1. Custom Shortcuts (Highest Priority)
         for button in self.buttons:
@@ -1507,12 +1508,18 @@ class Dashboard(WindowMoveMixin, QWidget):
                     return
 
         # 2. Quick search (a tile bound to the same keys wins)
-        if self._quick_search_available() and event_matches_shortcut(event, self.quick_search_shortcut()):
+        if self._only_grid_shown() and event_matches_shortcut(event, self.quick_search_shortcut()):
             self.open_quick_search()
             event.accept()
             return
 
-        super().keyPressEvent(event)
+        # 3. Getting around
+        if event.key() == Qt.Key.Key_Escape:
+            self._go_back()
+        elif event.key() in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown) and self._only_grid_shown():
+            self.switch_to_page(1 if event.key() == Qt.Key.Key_PageDown else -1)
+        else:
+            super().keyPressEvent(event)
 
     # ── Quick search ──
 
@@ -1522,11 +1529,12 @@ class Dashboard(WindowMoveMixin, QWidget):
             return DEFAULT_QUICK_SEARCH_SHORTCUT
         return sc.get('value', '')
 
-    def _quick_search_available(self) -> bool:
-        """Only over the grid: not in settings, the tile editor or Assist."""
+    def _only_grid_shown(self) -> bool:
+        """Not in settings, the tile editor, Assist, the search or the connect screen."""
         return (
             not self._assist_active
             and not self.quick_search.isVisible()
+            and self.connect_screen.isHidden()
             and self.stack_widget.currentWidget() is self.grid_scroll
         )
 
@@ -1543,7 +1551,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         colors = self.theme_manager.get_colors() if self.theme_manager else {}
         self.quick_search.apply_theme(
             QColor(colors.get('base', '#2d2d2d')),
-            QColor(colors.get('accent', '#4285F4')),
+            QColor(colors.get('accent', '#0078d4')),
         )
         self.quick_search.set_shortcut(self.quick_search_shortcut())
         self.quick_search.set_live_states(self._entity_states)
@@ -1606,6 +1614,11 @@ class Dashboard(WindowMoveMixin, QWidget):
             if btn.isVisible():
                 btn.play_entry_animation()
 
+    def _empty_meters(self):
+        """For a picture of the grid that comes before the entry animations, so that they don't start with a drop."""
+        for btn in self.buttons:
+            btn.play_entry_animation(hold=True)
+
     def paintEvent(self, event):
         """Paint overlay and effects."""
         painter = QPainter(self)
@@ -1648,33 +1661,38 @@ class Dashboard(WindowMoveMixin, QWidget):
         # Use border_anim state to control drawing duration
         if self.border_anim.state() == QPropertyAnimation.State.Running:
             rect = QRectF(self.container.geometry()).adjusted(0, 0, 0, 0)
-            if self._border_effect == 'Rainbow':
-                draw_rainbow_border(painter, rect, self._border_progress)
-            elif self._border_effect == 'Aurora Borealis':
-                draw_aurora_border(painter, rect, self._border_progress)
-            elif self._border_effect == 'Prism Shard':
-                draw_prism_shard_border(painter, rect, self._border_progress)
-            elif self._border_effect == 'Liquid Mercury':
-                draw_liquid_mercury_border(painter, rect, self._border_progress)
+            # The light comes from the side of the tray, where the window comes from.
+            side = rect.bottom() if self._get_tray_position() == 'bottom' else rect.top()
+            draw_border(
+                painter,
+                self._border_effect,
+                rect,
+                self._border_progress,
+                window=True,
+                origin=QPointF(rect.center().x(), side),
+                light=self.theme_manager and self.theme_manager.get_effective_theme() == 'light',
+            )
 
     def _on_dimmer_requested(self, slot: int, rect: QRect):
         config = self._get_button_config(slot)
         self.overlay_manager.start_dimmer(slot, rect, config)
 
+    def _on_speaker_requested(self, slot: int, rect: QRect):
+        self.overlay_manager.start_speaker(slot, rect, self._get_button_config(slot))
+
     def _on_climate_requested(self, slot: int, rect: QRect):
         config = self._get_button_config(slot)
         self.overlay_manager.start_climate(slot, rect, config)
 
+    def _on_number_requested(self, slot: int, rect: QRect):
+        self.overlay_manager.start_number(slot, rect, self._get_button_config(slot))
+
     def _on_weather_requested(self, slot: int, rect: QRect):
         config = self._get_button_config(slot)
-
-        # Forecast fetching requires an HA API call, so forward the request to
-        # the main app rather than handling it here.
-        self.weather_forecast_requested.emit(slot, rect, config)
-
-    def _on_volume_requested(self, slot: int, rect: QRect):
-        config = self._get_button_config(slot)
-        self.overlay_manager.start_volume(slot, rect, config)
+        entity_id = config.get('entity_id')
+        if entity_id:
+            self.overlay_manager.start_weather(slot, rect, config, self._forecasts.get(entity_id))
+            self.weather_forecast_requested.emit(entity_id)  # the app has the connection to Home Assistant
 
     def _on_printer_requested(self, slot: int, rect: QRect, config: dict):
         self.overlay_manager.start_printer(slot, rect, config)
@@ -1704,6 +1722,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         for btn in self.buttons:
             if btn.config.get('entity_id') == entity_id and btn.config.get('type') == 'media_player':
                 btn.set_album_art(pixmap)
+        self.overlay_manager.update_media_art(entity_id, pixmap)
 
     def update_entity_state(self, entity_id: str, state: dict, live: bool = False):
         """Update a button/widget when entity state changes.
@@ -1720,9 +1739,29 @@ class Dashboard(WindowMoveMixin, QWidget):
                 if live and state:
                     button.flash_refresh_indicator()
             elif role == 'redraw':
-                # The painter reads the latest value from _entity_states.
+                # The tile reads the latest value from _entity_states.
                 button.update_content()
         self.overlay_manager.update_entity_state(entity_id, state)
+
+    def set_forecast(self, entity_id: str, forecasts: list):
+        """The coming days, for the weather card."""
+        if not forecasts and self._forecasts.get(entity_id):
+            return  # a request that failed: keep the last good one
+        self._forecasts[entity_id] = forecasts
+        self.overlay_manager.update_forecast(entity_id, forecasts)
+
+    def set_history(self, entity_id: str, history: tuple):
+        """The last 24 hours of a sensor, for the line on its tile."""
+        self._histories[entity_id] = history
+        for button in self.buttons:
+            if button.config.get('entity_id') == entity_id:
+                button.update_content()
+
+    def set_connection_lost(self, lost: bool):
+        """Show every tile as offline while Home Assistant can't be reached."""
+        self._connection_lost = lost
+        for button in self.buttons:
+            button.set_connection_lost(lost)
 
     def update_camera_image(self, entity_id: str, pixmap):
         """Update a camera button with a new image."""
@@ -1759,6 +1798,14 @@ class Dashboard(WindowMoveMixin, QWidget):
     def on_button_dropped(self, source: int, target: int):
         self.buttons_reordered.emit(source, target)
 
+    def show_connect_screen(self, show: bool, address: str = ''):
+        """Show the "Connect to Home Assistant" button in place of the grid while Prism isn't set up."""
+        if show and self.connect_screen.isHidden():
+            self.connect_screen.address.setText(address or DEFAULT_ADDRESS)
+            self.connect_screen.show_ready()
+        self.connect_screen.setVisible(show)
+        self.grid_widget.setVisible(not show)
+
     def on_theme_changed(self, theme: str):
         for button in self.buttons:
             button.invalidate_style_cache()
@@ -1780,6 +1827,7 @@ class Dashboard(WindowMoveMixin, QWidget):
             self._anim_progress = 0.0
             self.move(self._target_pos)
             self._ignore_focus_loss = True
+            self._empty_meters()
             self._wayland_stage.present_fade_in(
                 screen,
                 blur_enabled=self._glass_ui,
@@ -1813,8 +1861,7 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         # Start Entrance Animation
         self.anim.stop()
-        self.anim.setDuration(250)  # Fast, snappy
-        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.anim.setDuration(motion.OPEN)
         self.anim.setStartValue(0.0)
         self.anim.setEndValue(1.0)
         self.anim.start()
@@ -1845,16 +1892,20 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._trigger_button_entry_animations()
 
     def toggle(self, tray_geometry: QRect | None = None):
-        if self._wayland_stage is not None:
-            if self._wayland_stage.is_showing():
-                self.close_animated()
-            else:
-                self.show_near_tray(tray_geometry=tray_geometry)
-            return
-        if self.isVisible() and self.windowOpacity() > 0.1:
+        if self.is_open():
             self.close_animated()
         else:
             self.show_near_tray(tray_geometry=tray_geometry)
+
+    def is_open(self) -> bool:
+        if self._wayland_stage is not None:
+            return self._wayland_stage.is_showing()
+        return self.isVisible() and self.windowOpacity() > 0.1
+
+    def bring_to_front(self):
+        self._raise_stage()
+        self.raise_()
+        self.activateWindow()
 
     def show_for_assist(self, tray_geometry: QRect | None = None):
         """Show the window at full opacity with no entrance animation, so a
@@ -1867,6 +1918,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         self.anim.stop()
         self.set_anim_progress(1.0)
         super().show()
+        self._trigger_button_entry_animations()  # an opening that was interrupted may have left the meters empty
         self.notice_center.dashboard_shown()
         QTimer.singleShot(0, self._activate_after_show)
 
@@ -1897,8 +1949,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         # Recalculate target position from current window position
         self._target_pos = QPoint(self.x(), self.y())
 
-        self.anim.setDuration(200)
-        self.anim.setEasingCurve(QEasingCurve.Type.InQuad)
+        self.anim.setDuration(motion.CHANGE)
         self.anim.setStartValue(self._anim_progress)
         self.anim.setEndValue(0.0)
         self.anim.start()
@@ -2012,8 +2063,6 @@ class Dashboard(WindowMoveMixin, QWidget):
 
     def changeEvent(self, event):
         """Handle window activation changes."""
-        from PyQt6.QtCore import QEvent
-
         if event.type() == QEvent.Type.ActivationChange:
             if not self.isActiveWindow():
                 # Window lost focus? Close it.
@@ -2054,8 +2103,9 @@ class Dashboard(WindowMoveMixin, QWidget):
     def set_anim_progress(self, val):
         self._anim_progress = val
 
-        # 1. Opacity (QtWayland has none, and warns on every call)
-        if not QApplication.platformName().startswith('wayland'):
+        # 1. Opacity (QtWayland has none, and warns on every call). Not on GNOME: Blur my Shell keeps the
+        # opacity a window opens with and puts it back on focus, so a fade from 0 made Prism invisible.
+        if not QApplication.platformName().startswith('wayland') and not is_gnome_wayland_session():
             self.setWindowOpacity(val)
 
         # 2. Slide relative to the tray edge.
@@ -2128,16 +2178,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         self.settings_widget.request_delete_shortcut.connect(self._on_settings_delete_shortcut)
 
         # Wrap in ScrollArea for smooth animation (avoids squashing)
-        self.settings_scroll = QScrollArea()
-        self.settings_scroll.setWidgetResizable(True)
-        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        # Transparent background
-        self.settings_scroll.setStyleSheet("background: transparent;")
-        # Disable wheel scrolling - content should fit
-        self.settings_scroll.wheelEvent = lambda e: e.ignore()
-        self.settings_scroll.setWidget(self.settings_widget)
+        self.settings_scroll = FormScrollArea(self.settings_widget)
 
         # Add ScrollArea to stack (index 1)
         self.stack_widget.addWidget(self.settings_scroll)
@@ -2157,16 +2198,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         self.edit_widget.size_changed.connect(self._on_edit_size_changed)
         self.edit_widget.custom_colors_changed.connect(self._on_custom_colors_changed)
 
-        self.edit_scroll = QScrollArea()
-        self.edit_scroll.setWidget(self.edit_widget)
-        self.edit_scroll.setWidgetResizable(True)
-        self.edit_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.edit_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.edit_scroll.setStyleSheet("background: transparent; border: none;")
-        self.edit_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        # Disable wheel scrolling - content should fit
-        self.edit_scroll.wheelEvent = lambda e: e.ignore()
-
+        self.edit_scroll = FormScrollArea(self.edit_widget)
         self.stack_widget.addWidget(self.edit_scroll)
 
     def _on_settings_saved(self, config: dict):
@@ -2177,7 +2209,7 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         # Update local config immediately
         app = config.get('appearance', {})
-        self._border_effect = app.get('border_effect', 'Rainbow')
+        self._border_effect = chosen_border(app)
         self.overlay_manager.set_border_effect(self._border_effect)
 
         # Update custom colors
@@ -2195,8 +2227,6 @@ class Dashboard(WindowMoveMixin, QWidget):
             self._glass_bg_pixmap = None
         self._button_style = app.get('button_style', 'Gradient').capitalize()
         self._temperature_unit = app.get('temperature_unit', 'celsius')
-
-        self._live_dimming = True
 
         # Propagate to buttons
         for btn in self.buttons:
@@ -2315,6 +2345,8 @@ class Dashboard(WindowMoveMixin, QWidget):
             return
 
         target_height = self._calculate_view_height('edit_button')
+        # Also when the window is already as tall as the screen allows and stays that way.
+        self.edit_widget.setFixedHeight(self.edit_widget.get_content_height())
 
         if abs(target_height - self.height()) <= 2:
             return
@@ -2329,7 +2361,6 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._anim_start_height = self.height()
         self._anim_target_height = target_height
         self._anim_start_time = time.perf_counter()
-        self._anim_duration = 0.18
 
         # Anchor exactly to the current bottom so sizing is perfectly stable,
         # _on_transition_done will run when finished to reset the anchor precisely
@@ -2404,9 +2435,16 @@ class Dashboard(WindowMoveMixin, QWidget):
             return self._wayland_stage.bounds(self._screen_for_tray_geometry()).height()
         return screen.availableGeometry().height()
 
+    def _set_form_scroll_bars(self, policy):
+        for name in ('settings_scroll', 'edit_scroll'):
+            if hasattr(self, name):
+                getattr(self, name).setVerticalScrollBarPolicy(policy)
+
     def _lock_view_sizes(self, target_view: str, target_height: int):
         """Lock widget sizes before animation to prevent jitter."""
         width = self._fixed_width - (ROOT_MARGIN * 2)
+        # Mid-animation everything is briefly too tall: bars wait for _on_transition_done.
+        self._set_form_scroll_bars(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         if target_view == 'settings':
             if self.settings_widget:
@@ -2419,7 +2457,8 @@ class Dashboard(WindowMoveMixin, QWidget):
 
         elif target_view == 'edit_button':
             if hasattr(self, 'edit_widget'):
-                self.edit_widget.setFixedSize(width, target_height)
+                # At its own height even when the window can't be that tall: the rest scrolls.
+                self.edit_widget.setFixedSize(width, self.edit_widget.get_content_height())
 
         elif target_view == 'grid':
             # Lock Grid Widget size to true grid height
@@ -2436,6 +2475,8 @@ class Dashboard(WindowMoveMixin, QWidget):
         if self._current_view == view_name:
             return
 
+        if self._current_view == 'settings' and self.settings_widget:
+            self.settings_widget.load_config()  # drop what wasn't saved
         # 1. Capture state before transition
         if self._current_view == 'grid':
             self._grid_height = self.height() - self._drawer_h()
@@ -2458,7 +2499,6 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._anim_start_height = start_height
         self._anim_target_height = target_height
         self._anim_start_time = time.perf_counter()
-        self._anim_duration = 0.25
         self._anchor_top_y = self.geometry().y()
         self._anchor_bottom_y = self.geometry().y() + self.height()
         self._anchor_right_x = self.geometry().x() + self.width()
@@ -2493,10 +2533,12 @@ class Dashboard(WindowMoveMixin, QWidget):
 
     def _show_view_widget(self, view_name: str):
         if view_name == 'settings':
+            self.settings_scroll.verticalScrollBar().setValue(0)
             self.stack_widget.setCurrentWidget(self.settings_scroll)
         elif view_name == 'grid':
             self.stack_widget.setCurrentWidget(self.grid_scroll)
         elif view_name == 'edit_button' and hasattr(self, 'edit_scroll'):
+            self.edit_scroll.verticalScrollBar().setValue(0)
             self.stack_widget.setCurrentWidget(self.edit_scroll)
 
     def show_settings(self):
@@ -2562,14 +2604,13 @@ class Dashboard(WindowMoveMixin, QWidget):
         self._anim_start_height = self.height()
         self._anim_target_height = target_h
         self._anim_start_time = time.perf_counter()
-        self._anim_duration = 0.2
         self._animation_timer.start()
 
     def _on_animation_frame(self):
         """Custom high-precision animation loop."""
         now = time.perf_counter()
         elapsed = now - self._anim_start_time
-        progress = min(1.0, elapsed / self._anim_duration)
+        progress = min(1.0, elapsed * 1000 / motion.OPEN)
 
         # Cubic Ease Out: 1 - pow(1 - x, 3)
         eased = 1.0 - pow(1.0 - progress, 3)
@@ -2617,8 +2658,7 @@ class Dashboard(WindowMoveMixin, QWidget):
         # Store refs to prevent garbage collection during anim
         self._current_footer_effect = effect
         self._current_footer_anim = QPropertyAnimation(effect, b"opacity")
-        self._current_footer_anim.setDuration(300)
-        self._current_footer_anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+        self._current_footer_anim.setDuration(motion.TOUCH)
         self._current_footer_anim.setStartValue(0.0)
         self._current_footer_anim.setEndValue(1.0)
 
@@ -2644,6 +2684,7 @@ class Dashboard(WindowMoveMixin, QWidget):
                 self.height_anim.finished.disconnect(self._on_transition_done)
         except TypeError:  # not connected
             pass
+        self._set_form_scroll_bars(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
         # Unlock grid size so it behaves normally (if we are in grid view)
         if self._current_view == 'grid':
@@ -2779,10 +2820,20 @@ class Dashboard(WindowMoveMixin, QWidget):
 
     def eventFilter(self, obj, event):
         """App-level event filter to reset resize cursor when mouse moves over child widgets."""
-        from PyQt6.QtCore import QEvent
-
+        kind = event.type()
+        if kind != QEvent.Type.MouseMove and kind != QEvent.Type.Wheel:
+            return False  # every event in the app comes through here, so be quick
         if (
-            event.type() == QEvent.Type.MouseMove
+            kind == QEvent.Type.Wheel
+            and isinstance(obj, (QComboBox, QAbstractSpinBox))
+            and isinstance(form := self.stack_widget.currentWidget(), FormScrollArea)
+            and form.can_scroll()
+            and form.isAncestorOf(obj)
+        ):
+            event.ignore()  # on to the scroll area, instead of changing the value under the cursor
+            return True
+        if (
+            kind == QEvent.Type.MouseMove
             and not self._is_resizing_window
             and self._current_view == 'grid'
             and not self._assist_active
@@ -2929,7 +2980,7 @@ def _entity_role(cfg: dict, entity_id: str) -> str | None:
     """'state' if the entity drives this tile, 'redraw' if the tile only shows it, else None.
 
     A 3D printer tile is driven by its state entity and also shows its
-    camera, nozzle and bed entities.
+    camera, progress and temperatures.
     """
     if cfg.get('entity_id') == entity_id:
         return 'state'
@@ -2937,5 +2988,5 @@ def _entity_role(cfg: dict, entity_id: str) -> str | None:
         return None
     if entity_id == cfg.get('printer_state_entity'):
         return 'state'
-    shown = (cfg.get('printer_camera_entity'), cfg.get('printer_nozzle_entity'), cfg.get('printer_bed_entity'))
-    return 'redraw' if entity_id in shown else None
+    shown = ('camera', 'progress', 'nozzle', 'nozzle_target', 'bed', 'bed_target')
+    return 'redraw' if entity_id in [cfg.get(f'printer_{name}_entity') for name in shown] else None

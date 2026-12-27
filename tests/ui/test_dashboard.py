@@ -1,10 +1,12 @@
 import copy
 
 import pytest
-from PyQt6.QtCore import Qt, QRect
-from PyQt6.QtGui import QKeyEvent, QPixmap
+from PyQt6.QtCore import Qt, QPoint, QPointF, QRect
+from PyQt6.QtGui import QKeyEvent, QMouseEvent, QPixmap, QWheelEvent
 from PyQt6.QtCore import QEvent
+from PyQt6.QtWidgets import QApplication
 
+from core.localization_manager import current_language, t
 from ui.constants import calculate_width
 from ui.dashboard import Dashboard
 from ui.theme_manager import ThemeManager
@@ -121,7 +123,7 @@ def test_cached_state_applied_when_button_assigned_later(make_dashboard):
 
 def test_widget_state_formats_value_with_unit(dash):
     dash.update_entity_state('sensor.temp', {'state': '21.5', 'attributes': {'unit_of_measurement': 'W'}})
-    assert by_entity(dash, 'sensor.temp').value_label.text() == '21.5W'
+    assert by_entity(dash, 'sensor.temp').state_label.text() == '21.5 W'
 
 
 def test_live_update_flashes_indicator_only_when_live(make_dashboard):
@@ -146,6 +148,7 @@ def test_printer_secondary_entities_trigger_redraw_not_state(make_dashboard):
                 'printer_camera_entity': 'camera.p',
                 'printer_nozzle_entity': 'sensor.nozzle',
                 'printer_bed_entity': 'sensor.bed',
+                'printer_progress_entity': 'sensor.progress',
             }
         ]
     )
@@ -154,6 +157,9 @@ def test_printer_secondary_entities_trigger_redraw_not_state(make_dashboard):
     assert btn._state == 'printing'
     d.update_entity_state('sensor.nozzle', {'state': '200', 'attributes': {}})
     assert btn._state == 'printing'
+    d.update_entity_state('sensor.progress', {'state': '42', 'attributes': {}})
+    assert btn._state == 'printing' and btn.level == 0.42
+    assert '42%' in btn.state_label.text()
 
 
 def test_camera_image_updates_camera_and_printer_buttons(make_dashboard):
@@ -308,6 +314,23 @@ def test_resize_clamped_to_grid_edge(dash):
 def test_resize_ignores_unknown_slot_and_empty_button(dash):
     dash.handle_button_resize(99, 2, 2)
     dash.handle_button_resize(2, 2, 2)
+
+
+def test_a_tile_can_be_resized_twice_in_a_row(dash, qtbot):
+    dash.show()
+    tile = next(b for b in dash.buttons if b.config and b.config.get('entity_id'))
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    clicks = []
+    dash.button_clicked.connect(clicks.append)
+    for _ in range(2):
+        corner = QPoint(tile.width() - 5, tile.height() - 5)
+        at = QPointF(corner)
+        tile.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, at, at, none, none, Qt.KeyboardModifier(0)))
+        qtbot.waitUntil(lambda: tile._resize_handle_opacity == 1.0, timeout=1000)
+        qtbot.mousePress(tile, left, pos=corner)
+        assert tile._is_resizing
+        qtbot.mouseRelease(tile, left, pos=corner)
+    assert clicks == []
 
 
 def test_resize_finished_saves(dash, qtbot):
@@ -780,11 +803,16 @@ def test_resize_drag_measures_in_stable_coordinates(dash, monkeypatch, qt_platfo
     assert (point.x(), point.y()) == expected
 
 
-@pytest.mark.parametrize('qt_platform, calls', [('xcb', [0.5]), ('wayland', [])])
-def test_window_opacity_is_left_alone_on_wayland(dash, monkeypatch, qt_platform, calls):
+@pytest.mark.parametrize(
+    'qt_platform, gnome, calls', [('xcb', False, [0.5]), ('xcb', True, []), ('wayland', False, [])]
+)
+def test_window_opacity_is_left_alone_on_wayland_and_gnome(dash, monkeypatch, qt_platform, gnome, calls):
     from PyQt6.QtWidgets import QApplication
 
+    import ui.dashboard as dashboard_mod
+
     seen = []
+    monkeypatch.setattr(dashboard_mod, 'is_gnome_wayland_session', lambda: gnome)
     monkeypatch.setattr(QApplication, 'platformName', staticmethod(lambda: qt_platform))
     monkeypatch.setattr(dash, 'setWindowOpacity', seen.append)
     dash.set_anim_progress(0.5)
@@ -1005,3 +1033,205 @@ def test_dashboard_on_kwin_uses_compositor_blur(make_dashboard, monkeypatch):
     x, y, w, h, r = attached[-1][1]()
     geo = d.container.geometry()
     assert (x, y, w, h, r) == (geo.x(), geo.y(), geo.width(), geo.height(), 12)
+
+
+# --- offline tiles ---
+
+
+def shown_on(tile):
+    labels = (tile.value_label, tile.name_label, tile.state_label)
+    return tile.styleSheet(), [None if w.isHidden() else w.text() for w in labels]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {'type': 'switch'},
+        {'type': 'widget', 'display_style': 'gauge'},
+        {'type': 'media_player'},
+        {'type': 'climate'},
+        {'type': 'weather'},
+        {'type': 'camera'},
+        {'type': 'sun'},
+        {'type': 'lock'},
+    ],
+    ids=lambda extra: extra['type'],
+)
+def test_unavailable_entity_shows_the_offline_look_until_it_is_back(make_dashboard, extra):
+    d = make_dashboard([{'entity_id': 'x.y', 'label': 'Thing', 'row': 0, 'col': 0, **extra}])
+    tile = by_entity(d, 'x.y')
+    d.update_entity_state('x.y', {'state': 'off', 'attributes': {}})
+    before = shown_on(tile)
+
+    d.update_entity_state('x.y', {'state': 'unavailable', 'attributes': {}})
+    assert shown_on(tile) != before
+    assert shown_on(tile)[1][1:] == ['Thing', 'Offline'] and 'background: transparent' in tile.styleSheet()
+    tile.grab()
+
+    d.update_entity_state('x.y', {'state': 'off', 'attributes': {}})
+    assert shown_on(tile) == before
+
+
+def test_lost_connection_marks_every_home_assistant_tile(make_dashboard):
+    pin = {'type': 'pin_window', 'row': 0, 'col': 3}
+    d = make_dashboard([*BUTTONS, pin])
+    d.set_connection_lost(True)
+    assert {b.config['type']: b.offline for b in d.buttons if b.config} == {
+        'switch': True,
+        'widget': True,
+        'pin_window': False,
+    }
+    d.set_buttons(copy.deepcopy([BUTTONS[2] | {'page': 0}]), APPEARANCE)  # tiles built while offline
+    assert by_entity(d, 'script.go').offline
+    d.set_connection_lost(False)
+    assert not any(b.offline for b in d.buttons)
+
+
+# --- settings and editor on a small screen ---
+
+
+@pytest.fixture
+def forms(make_dashboard, qtbot, monkeypatch):
+    """A dashboard with Settings and the editor; call it to open one and wait for the animation."""
+    d = make_dashboard()
+    d._init_settings_widget(d.config)
+    d.show()
+
+    def _open(show, room):
+        monkeypatch.setattr(d, '_room_height', lambda: room)
+        show()
+        qtbot.waitUntil(lambda: not d._animation_timer.isActive(), timeout=3000)
+        QApplication.processEvents()
+        return d.stack_widget.currentWidget()
+
+    _open.dash = d
+    return _open
+
+
+def wheel_down(widget) -> bool:
+    """Turn the wheel over a widget; False if it left the event for its parent."""
+    pos = QPointF(widget.rect().center())
+    down = QPoint(0, -120)
+    event = QWheelEvent(
+        pos,
+        QPointF(widget.mapToGlobal(pos.toPoint())),
+        QPoint(),
+        down,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(widget, event)
+    return event.isAccepted()
+
+
+@pytest.mark.parametrize("view", ['settings', 'editor'])
+def test_forms_scroll_only_when_the_screen_is_too_short(forms, view):
+    d = forms.dash
+    show = d.show_settings if view == 'settings' else lambda: d.show_edit_button(0, dict(BUTTONS[0]))
+    combo = d.settings_widget.theme_combo if view == 'settings' else d.edit_widget.type_combo
+
+    area = forms(show, 3000)
+    assert not area.can_scroll()
+    forms(lambda: d.transition_to('grid'), 3000)
+
+    area = forms(show, 340)
+    assert area.can_scroll() and area.verticalScrollBar().isVisible()
+    chosen = combo.currentIndex()
+    assert not wheel_down(combo) and combo.currentIndex() == chosen  # scrolling past a list must not change it
+    wheel_down(area.viewport())
+    assert area.verticalScrollBar().value() > 0
+
+
+def test_switching_type_on_a_short_screen_gives_the_new_fields_room(forms, qtbot):
+    d = forms.dash
+    forms(lambda: d.show_edit_button(0, dict(BUTTONS[1])), 340)
+    e = d.edit_widget
+    before = e.height()
+    e.type_combo.setCurrentIndex([kind[1] for kind in e.TYPE_DEFINITIONS].index('3d_printer'))
+    qtbot.waitUntil(lambda: e.height() > before, timeout=2000)
+    assert e.height() >= e.sizeHint().height()
+
+
+def test_editor_has_room_for_a_tile_with_more_fields_than_the_last_one(forms):
+    d = forms.dash
+    e = d.edit_widget
+    forms(lambda: d.show_edit_button(0, {'type': 'switch', 'entity_id': 'light.a'}), 3000)
+    before = e.height()
+    forms(lambda: d.transition_to('grid'), 3000)
+    gauge = {'type': 'widget', 'entity_id': 'sensor.a', 'display_style': 'gauge'}
+    forms(lambda: d.show_edit_button(0, gauge), 3000)
+    assert e.height() > before
+    assert e.height() >= e.sizeHint().height()
+
+
+def test_back_drops_unsaved_settings(forms):
+    d = forms.dash
+    w = d.settings_widget
+    saved = w.theme_combo.currentIndex()
+    forms(d.show_settings, 3000)
+    w.theme_combo.setCurrentIndex((saved + 1) % w.theme_combo.count())
+    w.language_combo.setCurrentIndex(w._language_codes.index('de'))
+    assert current_language() == 'de'
+
+    w.back_btn.click()
+    assert w.theme_combo.currentIndex() == saved
+    assert current_language() == 'en'
+    assert w._language_restart_note.isHidden()
+
+
+def test_saved_settings_survive_leaving(forms):
+    d = forms.dash
+    w = d.settings_widget
+    forms(d.show_settings, 3000)
+    w.theme_combo.setCurrentIndex(1)
+    w.save_settings()
+    assert d.config['appearance']['theme'] == 'light'
+    assert w.theme_combo.currentIndex() == 1
+
+
+def test_editor_title_says_what_it_does(forms):
+    d = forms.dash
+    forms(lambda: d.show_edit_button(1, {}), 3000)
+    assert d.edit_widget.title_label.text() == t('button_editor.title_add')
+    forms(lambda: d.transition_to('grid'), 3000)
+    forms(lambda: d.show_edit_button(0, dict(BUTTONS[0])), 3000)
+    assert d.edit_widget.title_label.text() == t('button_editor.title_edit')
+
+
+def test_connect_screen_takes_the_place_of_the_grid(dash, qtbot):
+    dash.show()
+    dash.show_connect_screen(True, 'http://10.0.0.5:8123')
+    screen = dash.connect_screen
+    assert screen.isVisible() and not dash.grid_widget.isVisible()
+    assert screen.address.text() == 'http://10.0.0.5:8123'
+    assert not dash._only_grid_shown()
+    screen.show_waiting()
+    dash.show_connect_screen(True)  # another setting was saved meanwhile
+    assert 'browser window' in screen.message.text()
+    dash.show_connect_screen(False)
+    assert not screen.isVisible() and dash.grid_widget.isVisible() and dash._only_grid_shown()
+
+
+def test_page_keys_and_escape(dash, monkeypatch):
+    dash.show()
+
+    def press(key):
+        dash.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
+
+    press(Qt.Key.Key_PageDown)
+    assert dash._current_page == 1
+    press(Qt.Key.Key_PageDown)  # there is no third page
+    assert dash._current_page == 1
+    press(Qt.Key.Key_PageUp)
+    assert dash._current_page == 0
+
+    closed = []
+    monkeypatch.setattr(dash, 'close_animated', lambda: closed.append(True))
+    dash._init_settings_widget(dash.config)
+    dash.show_settings()
+    press(Qt.Key.Key_PageDown)  # scrolls there, and must not change the page behind it
+    assert dash._current_page == 0
+    press(Qt.Key.Key_Escape)
+    assert dash._current_view != 'settings' and closed == []
