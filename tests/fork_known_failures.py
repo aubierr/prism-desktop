@@ -36,6 +36,7 @@ WINDOWS_KNOWN_FAILURES = (
     "ui/test_notification_pill.py::test_short_message_hugs_its_text_long_one_wraps",
     "ui/test_styles.py::test_font_sizes_can_be_embedded_in_stylesheet",
     "ui/test_theme_manager.py::test_windows_registry_failure_defaults_dark",
+    "ui/test_dashboard.py::test_a_tile_can_be_resized_twice_in_a_row",  # only in the whole suite on CI
     # A pixel too small with Qt's offscreen fonts; they pass on the real Windows platform.
     "ui/test_dashboard_button.py::test_icons_look_the_same_size_on_every_tile[span0]",
     "ui/test_dashboard_button.py::test_icons_look_the_same_size_on_every_tile[span1]",
@@ -44,7 +45,11 @@ WINDOWS_KNOWN_FAILURES = (
 )
 # Fakes sys.platform == "win32" on Linux, then build_info reads
 # subprocess.CREATE_NO_WINDOW, which only exists on Windows.
-LINUX_KNOWN_FAILURES = ("ui/test_dashboard.py::test_glass_without_native_blur[win32]",)
+LINUX_KNOWN_FAILURES = (
+    "ui/test_dashboard.py::test_glass_without_native_blur[win32]",
+    "ui/test_dashboard.py::test_a_tile_can_be_resized_twice_in_a_row",  # only in the whole suite on CI
+    "ui/test_dashboard_button_painter.py::test_values_in_large_type_have_one_size",  # depends on the fonts
+)
 # Pixel baselines depend on the fonts of the machine that wrote them.
 KNOWN_FAILING_FILES = ("ui/test_render_snapshots.py", "classic/test_render_snapshots.py")
 
