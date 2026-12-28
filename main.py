@@ -1014,6 +1014,8 @@ class PrismDesktopApp(QObject):
 
     def _on_pc_resumed(self):
         def start():
+            if self._resume_task:
+                self._resume_task.cancel()
             self._resume_task = asyncio.create_task(self._report_resumed())
 
         QTimer.singleShot(0, start)  # deferred for qasync, as in _create_task_safe
@@ -1953,7 +1955,7 @@ class PrismDesktopApp(QObject):
         self._ws_connected = False
         if not self._offline_timer.isActive():  # also called after every failed retry
             self._offline_timer.start()
-        _create_task_safe(self._push_sensor_state(False))
+        # Nothing about logged_in: the PC is still on. _watch_session reports when it isn't.
 
     def _make_offline_timer(self) -> QTimer:
         """Waits a moment before the tiles say "offline": most dropped connections are back within seconds."""

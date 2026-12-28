@@ -1,4 +1,4 @@
-"""Fork: the logged_in sensor follows shutdown, sleep and wake-up on every system."""
+"""The logged_in sensor follows shutdown, sleep and wake-up on every system."""
 
 import asyncio
 import os
@@ -37,7 +37,6 @@ def _watcher():
         (ws.WM_ENDSESSION, 1, ["leaving"]),
         (ws.WM_ENDSESSION, 0, []),  # shutdown cancelled
         (ws.WM_POWERBROADCAST, ws.PBT_APMSUSPEND, ["leaving"]),
-        (ws.WM_POWERBROADCAST, ws.PBT_APMRESUMEAUTOMATIC, ["resumed"]),
         (ws.WM_POWERBROADCAST, 0x000A, []),  # power source changed
         (0x0011, 0, []),  # only asking whether the session may end
     ],
@@ -46,6 +45,15 @@ def test_windows_messages(qapp, message, wparam, expected):
     watcher, calls = _watcher()
     watcher.handle_message(message, wparam)
     assert calls == expected
+
+
+def test_windows_sleep_is_reported_once(qapp):
+    """Windows may send each message twice."""
+    watcher, calls = _watcher()
+    for wparam in (ws.PBT_APMSUSPEND, ws.PBT_APMRESUMEAUTOMATIC, ws.PBT_APMSUSPEND):
+        watcher.handle_message(ws.WM_POWERBROADCAST, wparam)
+        watcher.handle_message(ws.WM_POWERBROADCAST, wparam)
+    assert calls == ["leaving", "resumed", "leaving"]
 
 
 # Run in its own process: the tests' offscreen platform creates no real window.
@@ -63,7 +71,7 @@ send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 for message, wparam in ((ws.WM_POWERBROADCAST, ws.PBT_APMSUSPEND), (ws.WM_POWERBROADCAST, ws.PBT_APMRESUMEAUTOMATIC),
                         (ws.WM_ENDSESSION, 1)):
     send(int(watcher.winId()), message, wparam, 0)
-print(calls, watcher.isVisible())
+print(calls, watcher.isVisible(), bool(watcher._registration))
 """
 
 
@@ -74,7 +82,7 @@ def test_native_messages_reach_the_hidden_window():
     result = subprocess.run(
         [sys.executable, "-c", _NATIVE_PROBE], cwd=root, env=env, capture_output=True, text=True, timeout=60
     )
-    assert result.stdout.strip() == "['leaving', 'resumed', 'leaving'] False", result.stderr
+    assert result.stdout.strip() == "['leaving', 'resumed', 'leaving'] False True", result.stderr
 
 
 def test_leaving_cancels_the_resume_report_and_reports_logged_out(main_mod):
@@ -131,6 +139,19 @@ async def test_reconnect_registers_logged_in_with_its_real_state(main_mod, monke
     assert updated == ([states] if states else [])
 
 
+def test_a_lost_connection_does_not_report_logged_out(main_mod, monkeypatch):
+    started = []
+    monkeypatch.setattr(main_mod, "_create_task_safe", lambda coro: started.append(coro))
+    app = SimpleNamespace(
+        _ws_connected=True,
+        _offline_timer=SimpleNamespace(isActive=lambda: False, start=lambda: None),
+        _push_sensor_state=lambda value: value,
+    )
+    main_mod.PrismDesktopApp.on_ws_disconnected(app)
+    assert app._ws_connected is False
+    assert started == []
+
+
 async def test_register_sensors_sends_the_given_state(monkeypatch):
     sent = {}
 
@@ -170,10 +191,10 @@ def test_logind_reports_before_releasing_its_lock(member):
         held.append(True)
 
     watcher = ws.LogindSessionWatcher(leaving, lambda: None)
-    watcher._lock_fd = write_end
+    watcher._lock_fds = [write_end]
     watcher.handle_signal(_signal(member, True))
     assert held == [True]
-    assert watcher._lock_fd is None
+    assert watcher._lock_fds == []
     with pytest.raises(OSError):
         os.fstat(write_end)
 
@@ -185,7 +206,7 @@ async def test_logind_wake_up_reports_and_takes_a_new_lock():
     async def take_lock():
         calls.append("lock")
 
-    watcher._take_delay_lock = take_lock
+    watcher._take_delay_locks = take_lock
     watcher.handle_signal(_signal("PrepareForSleep", False))
     watcher.handle_signal(_signal("SessionNew", True))
     watcher.handle_signal(_signal("PrepareForSleep", True, interface="org.example.Other"))
@@ -231,3 +252,21 @@ def test_each_system_gets_its_watcher(qapp, monkeypatch, platform, kind):
     monkeypatch.setattr(ws.sys, "platform", platform)
     monkeypatch.setattr(getattr(ws, kind), "start", lambda self: None)
     assert type(ws.create_session_watcher(lambda: None, lambda: None)).__name__ == kind
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS notifications")
+def test_real_mac_notifications(qapp):
+    import AppKit
+
+    calls = []
+    watcher = ws.MacSessionWatcher(lambda: calls.append("leaving"), lambda: calls.append("resumed"))
+    watcher.start()
+    center = AppKit.NSWorkspace.sharedWorkspace().notificationCenter()
+    try:
+        center.postNotificationName_object_(AppKit.NSWorkspaceWillSleepNotification, None)
+        center.postNotificationName_object_(AppKit.NSWorkspaceDidWakeNotification, None)
+        assert calls == ["leaving", "resumed"]
+        assert len(watcher._observers) == 3
+    finally:
+        for observer in watcher._observers:
+            center.removeObserver_(observer)

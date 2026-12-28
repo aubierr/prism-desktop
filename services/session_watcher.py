@@ -30,6 +30,7 @@ WM_ENDSESSION = 0x0016
 WM_POWERBROADCAST = 0x0218
 PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMEAUTOMATIC = 0x0012  # sent on every wake-up, with or without a user present
+DEVICE_NOTIFY_WINDOW_HANDLE = 0
 
 LOGIND_NAME = "org.freedesktop.login1"
 LOGIND_PATH = "/org/freedesktop/login1"
@@ -47,9 +48,18 @@ class WindowsSessionWatcher(QWidget):
         super().__init__()
         self._on_leaving = on_leaving
         self._on_resumed = on_resumed
+        self._asleep = False
+        self._registration = None
 
     def start(self):
-        self.winId()  # creates the native window without showing it
+        window = int(self.winId())  # creates the native window without showing it
+        # PCs with Modern Standby only tell windows that asked about sleep.
+        register = ctypes.WinDLL("user32", use_last_error=True).RegisterSuspendResumeNotification
+        register.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+        register.restype = ctypes.wintypes.HANDLE
+        self._registration = register(window, DEVICE_NOTIFY_WINDOW_HANDLE)
+        if not self._registration:
+            logger.warning(f"[Session] No sleep notifications: error {ctypes.get_last_error()}")
 
     def nativeEvent(self, event_type, message):
         msg = ctypes.wintypes.MSG.from_address(int(message))
@@ -58,10 +68,14 @@ class WindowsSessionWatcher(QWidget):
 
     def handle_message(self, message: int, wparam: int):
         # WM_ENDSESSION with a false wParam means the shutdown was cancelled.
-        if (message == WM_ENDSESSION and wparam) or (message == WM_POWERBROADCAST and wparam == PBT_APMSUSPEND):
+        if message == WM_ENDSESSION and wparam:
             self._on_leaving()
-        elif message == WM_POWERBROADCAST and wparam == PBT_APMRESUMEAUTOMATIC:
-            self._on_resumed()
+        elif message == WM_POWERBROADCAST and wparam in (PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC):
+            asleep = wparam == PBT_APMSUSPEND
+            if asleep == self._asleep:
+                return  # can come twice: as a broadcast and because start() asked for it
+            self._asleep = asleep
+            (self._on_leaving if asleep else self._on_resumed)()
 
 
 class LogindSessionWatcher:
@@ -71,7 +85,7 @@ class LogindSessionWatcher:
         self._on_leaving = on_leaving
         self._on_resumed = on_resumed
         self._bus = None
-        self._lock_fd = None
+        self._lock_fds = []
 
     def start(self):
         # Deferred: the event loop is not running yet.
@@ -86,7 +100,7 @@ class LogindSessionWatcher:
             self._bus.add_message_handler(self.handle_signal)
             rule = f"type='signal',sender='{LOGIND_NAME}',interface='{LOGIND_MANAGER}',path='{LOGIND_PATH}'"
             await self._call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", rule)
-            await self._take_delay_lock()
+            await self._take_delay_locks()
         except Exception as e:
             logger.warning(f"[Session] Shutdown and sleep will not be reported, logind is unreachable: {e}")
 
@@ -104,27 +118,32 @@ class LogindSessionWatcher:
             )
         )
 
-    async def _take_delay_lock(self):
+    async def _take_delay_locks(self):
         """Ask logind to wait for us before it shuts down or suspends."""
-        reply = await self._call(
-            LOGIND_NAME,
-            LOGIND_PATH,
-            LOGIND_MANAGER,
-            "Inhibit",
-            "sleep:shutdown",
-            "Prism Desktop",
-            "Tell Home Assistant that this PC is going away",
-            "delay",
-        )
-        if reply.unix_fds:
-            self._lock_fd = reply.unix_fds[reply.body[0]]
-        else:
-            logger.warning("[Session] No delay lock from logind; the PC may leave before it is reported")
+        self._release_delay_locks()
+        # One lock each: logind refuses "sleep:shutdown" to anyone but root.
+        for what in ("sleep", "shutdown"):
+            reply = await self._call(
+                LOGIND_NAME,
+                LOGIND_PATH,
+                LOGIND_MANAGER,
+                "Inhibit",
+                what,
+                "Prism Desktop",
+                "Tell Home Assistant that this PC is going away",
+                "delay",
+            )
+            if reply.unix_fds:
+                self._lock_fds.append(reply.unix_fds[reply.body[0]])
+            else:
+                reason = reply.body or reply.error_name
+                logger.warning(
+                    f"[Session] No {what} lock from logind, the PC may leave before it is reported: {reason}"
+                )
 
-    def _release_delay_lock(self):
-        if self._lock_fd is not None:
-            os.close(self._lock_fd)
-            self._lock_fd = None
+    def _release_delay_locks(self):
+        while self._lock_fds:
+            os.close(self._lock_fds.pop())
 
     def handle_signal(self, msg):
         if msg.interface != LOGIND_MANAGER or msg.member not in ("PrepareForSleep", "PrepareForShutdown"):
@@ -133,10 +152,10 @@ class LogindSessionWatcher:
             try:
                 self._on_leaving()
             finally:
-                self._release_delay_lock()  # logind carries on once it is closed
+                self._release_delay_locks()  # logind carries on once they are closed
         else:
             self._on_resumed()
-            keep_task(asyncio.ensure_future(self._take_delay_lock()))
+            keep_task(asyncio.ensure_future(self._take_delay_locks()))
 
 
 class MacSessionWatcher:
